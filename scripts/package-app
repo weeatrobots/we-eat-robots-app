@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+"""Builds "We Eat Robots.app" for this Mac: the strip app with the collector and the CLI
+inside (no notarization, no network). The app's name, its bundle identifier and its
+signing identity come from the build setting (scripts/buildsetting.py): the public
+values unless the environment or a settings file says otherwise.
+
+  package-app [--out DIR] [--allow-dirty] [--adhoc] [--public]
+
+By default the bundle is signed ad hoc. WER_SIGN_IDENTITY names a signing identity, such
+as "Apple Development: Your Name (TEAMID)". A certificate gives every install the same
+identity to macOS, so a permission granted once (the calendar) holds across installs; an
+ad hoc signature is a new app each time and loses it (item 113). --adhoc signs ad hoc
+even when an identity is set; a named identity that is missing stops the build rather
+than falling back to it. --public ignores a local settings file and builds the public app.
+
+Output: DIR/<name>.app (default dist/, which git ignores) and beside it
+<name>.app.manifest.json with the commit and each binary's SHA-256 (the main
+executable's taken after the bundle is signed; the bundle's own build.json holds the
+collector's and the CLI's, which the bundle's signature then seals).
+
+  Contents/MacOS/WeEatRobots            the app (a regular app with a Dock icon)
+  Contents/Resources/bin/wer-capture the collector the app starts or reuses
+  Contents/Resources/bin/wer         the CLI
+  Contents/Resources/build.json           the same manifest, inside the bundle
+  Contents/Resources/Fonts/               IBM Plex Sans and Mono as IBM released them,
+                                          each family with its license (Resources/Fonts)
+  Contents/Resources/AppIcon.icns         built from Resources/Icon/app-icon-flat-1024.png
+
+A dirty working tree is refused unless --allow-dirty, so a bundle names the commit it
+was built from. Nothing is installed or launched.
+"""
+import hashlib
+import json
+import os
+import plistlib
+import shutil
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import buildsetting  # noqa: E402
+
+APP = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+REPO = APP
+VERSION = "0.6"
+FONTS = os.path.join(APP, "Resources", "Fonts")
+ENTITLEMENTS = os.path.join(APP, "Packaging", "app.entitlements")
+ICON_SOURCE = os.path.join(APP, "Resources", "Icon", "app-icon-flat-1024.png")
+FONT_FILES = [f"{family}/{name}-{weight}.otf" for family, name in (("ibm-plex-sans", "IBMPlexSans"), ("ibm-plex-mono", "IBMPlexMono"))
+              for weight in ("Regular", "Medium", "SemiBold", "Bold")]
+FONT_LICENSES = ["ibm-plex-sans/LICENSE.txt", "ibm-plex-mono/LICENSE.txt"]
+
+
+def run(*args, **kw):
+    return subprocess.run(args, check=True, capture_output=True, text=True, **kw).stdout.strip()
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def build_icns(dest):
+    """AppIcon.icns from the kit's flat 1024 px icon: every size macOS asks for, scaled
+    by sips and packed by iconutil."""
+    with tempfile.TemporaryDirectory() as tmp:
+        iconset = os.path.join(tmp, "AppIcon.iconset")
+        os.makedirs(iconset)
+        for points in (16, 32, 128, 256, 512):
+            for scale in (1, 2):
+                name = f"icon_{points}x{points}{'@2x' if scale == 2 else ''}.png"
+                px = str(points * scale)
+                run("sips", "-z", px, px, ICON_SOURCE, "--out", os.path.join(iconset, name))
+        run("iconutil", "--convert", "icns", "--output", dest, iconset)
+
+
+def main(argv):
+    setting = buildsetting.load(public="--public" in argv)
+    BUNDLE_ID, DISPLAY_NAME, APP_NAME = setting["bundle_id"], setting["name"], setting["app"]
+    out = os.path.join(APP, "dist")
+    if "--out" in argv:
+        out = os.path.realpath(argv[argv.index("--out") + 1])
+    dirty = run("git", "-C", REPO, "status", "--porcelain", "--", "Sources", "Package.swift", "Resources")
+    if dirty and "--allow-dirty" not in argv:
+        sys.exit("package-app: Sources, Package.swift or Resources has uncommitted changes; commit them or pass --allow-dirty")
+    commit = run("git", "-C", REPO, "rev-parse", "HEAD")
+    sign = "-" if "--adhoc" in argv or not setting["sign"] else setting["sign"]
+    if sign != "-" and f'"{sign}"' not in run("security", "find-identity", "-v", "-p", "codesigning"):
+        sys.exit(f"package-app: signing identity {sign!r} not in the keychain; set WER_SIGN_IDENTITY or pass --adhoc")
+    missing = [p for p in [ICON_SOURCE] + [os.path.join(FONTS, f) for f in FONT_FILES + FONT_LICENSES] if not os.path.isfile(p)]
+    if missing:
+        sys.exit("package-app: missing " + ", ".join(missing))
+    subprocess.run(["swift", "build", "-c", "release", "--arch", "arm64", "--package-path", APP], check=True,
+                   stdout=subprocess.DEVNULL)
+    bins = run("swift", "build", "-c", "release", "--arch", "arm64", "--package-path", APP, "--show-bin-path")
+
+    os.makedirs(out, exist_ok=True)
+    app = os.path.join(out, APP_NAME)
+    staging = app + ".building"
+    if os.path.exists(staging):
+        shutil.rmtree(staging)
+    macos = os.path.join(staging, "Contents", "MacOS")
+    rbin = os.path.join(staging, "Contents", "Resources", "bin")
+    os.makedirs(macos)
+    os.makedirs(rbin)
+    shutil.copy2(os.path.join(bins, "WeEatRobots"), os.path.join(macos, "WeEatRobots"))
+    for name in ("wer-capture", "wer"):
+        shutil.copy2(os.path.join(bins, name), os.path.join(rbin, name))
+    # The fonts as IBM released them, each family's license beside its files (the SIL
+    # Open Font License travels with every copy), and the icon: all before signing.
+    resources = os.path.join(staging, "Contents", "Resources")
+    for rel in FONT_FILES + FONT_LICENSES:
+        os.makedirs(os.path.dirname(os.path.join(resources, "Fonts", rel)), exist_ok=True)
+        shutil.copyfile(os.path.join(FONTS, rel), os.path.join(resources, "Fonts", rel))
+    # The kit's logo artwork, for the first screen, the cover and the island.
+    shutil.copytree(os.path.join(APP, "Resources", "Logo"), os.path.join(resources, "Logo"))
+    build_icns(os.path.join(resources, "AppIcon.icns"))
+    with open(os.path.join(staging, "Contents", "Info.plist"), "wb") as f:
+        plistlib.dump({
+            "CFBundleIdentifier": BUNDLE_ID,
+            "CFBundleName": DISPLAY_NAME,
+            "CFBundleDisplayName": DISPLAY_NAME,
+            "CFBundleIconFile": "AppIcon",
+            "CFBundleExecutable": "WeEatRobots",
+            "CFBundlePackageType": "APPL",
+            "CFBundleShortVersionString": VERSION,
+            "CFBundleVersion": commit[:12],
+            "LSMinimumSystemVersion": "26.0",
+            "NSHighResolutionCapable": True,
+            # Asked only when the user turns on meetings in Settings; the collector the app
+            # starts reads the calendar under the app's grant.
+            "NSCalendarsFullAccessUsageDescription":
+                "We Eat Robots shows your meetings on the day line: their titles and times, nothing else.",
+        }, f, sort_keys=True)
+
+    # Inner binaries first; their hashes go into the bundle's own manifest (signing the
+    # bundle afterwards leaves them as they are, and seals the manifest). The main
+    # executable is signed with the bundle, so its hash is taken after that, for the
+    # manifest beside the bundle.
+    for path in [os.path.join(rbin, "wer-capture"), os.path.join(rbin, "wer")]:
+        run("codesign", "--force", "--sign", sign, "--options", "runtime", "--timestamp=none",
+            "--entitlements", ENTITLEMENTS, path)
+    manifest = {
+        "bundle_id": BUNDLE_ID, "version": VERSION, "commit": commit, "dirty": bool(dirty),
+        "binaries": {rel: sha256(os.path.join(staging, rel)) for rel in (
+            "Contents/Resources/bin/wer-capture", "Contents/Resources/bin/wer")},
+    }
+    with open(os.path.join(staging, "Contents", "Resources", "build.json"), "w") as f:
+        json.dump(manifest, f, indent=2, sort_keys=True)
+    run("codesign", "--force", "--sign", sign, "--options", "runtime", "--timestamp=none",
+        "--entitlements", ENTITLEMENTS, staging)
+    run("codesign", "--verify", "--strict", "--deep", staging)
+    manifest["main_executable"] = sha256(os.path.join(staging, "Contents", "MacOS", "WeEatRobots"))
+
+    if os.path.exists(app):
+        shutil.rmtree(app)
+    os.rename(staging, app)
+    with open(app + ".manifest.json", "w") as f:
+        json.dump(manifest, f, indent=2, sort_keys=True)
+    print(f"built {app}")
+    print(f"  {DISPLAY_NAME}, {BUNDLE_ID}, signed {'ad hoc' if sign == '-' else 'with ' + sign} (from {setting['source']})")
+    print(f"  commit {commit[:12]}{' (dirty)' if dirty else ''}, collector build {manifest['binaries']['Contents/Resources/bin/wer-capture'][:12]}")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

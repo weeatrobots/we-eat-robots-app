@@ -1,0 +1,8 @@
+{
+  "name": "we-eat-robots",
+  "description": "Sends Claude Code session lifecycle metadata to the local We Eat Robots collector, without prompt text or tool content",
+  "version": "0.1.0",
+  "author": {
+    "name": "Tim Metz"
+  }
+}

@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+"""Writes a PREVIEW strip payload: A3's sample day (design/concepts/a3-lanes.html), for
+stills of the screens that need a full day. Synthetic: it never reaches a store, and
+every still rendered from it carries the PREVIEW label.
+
+  preview-payload <moment> <out.json>
+  moments: run (10:47, run 2), review (11:13, after the break), break (11:05, the cover),
+           report (18:25, past the soft finish), lock (18:40, a hard stop with the wait),
+           question (18:40, the lock asking about a check-in gap after a reopening)
+
+Then: WeEatRobots --render <state> <out.png> --payload <out.json>
+"""
+import json
+import sys
+from datetime import datetime, timedelta, timezone
+
+TZ = timezone(timedelta(hours=7))
+MID = datetime(2026, 9, 26, tzinfo=TZ).timestamp()
+
+
+def t(h, m, s=0):
+    return MID + h * 3600 + m * 60 + s
+
+
+LINES = [
+    ("L1", "Tide app concept", "🧠", "session_title", t(9, 4), None, ("reach", 120),
+     [(t(9, 6), t(9, 30)), (t(10, 12), t(10, 19)), (t(11, 13), t(11, 30)), (t(13, 31), t(13, 40)), (t(15, 30), t(15, 35)),
+      (t(17, 5), t(17, 26)), (t(18, 5), t(18, 25))]),
+    ("L2", "Station data import", "📰", "typed", t(9, 30), t(16, 55), None,
+     [(t(9, 30), t(9, 42)), (t(9, 47), t(10, 1)), (t(10, 59, 30), t(11, 2, 30)), (t(16, 38), t(16, 55))]),
+    ("L3", "Fix tide alert bug", "🚨", "session_title", t(10, 3), t(16, 38), None,
+     [(t(10, 29), t(10, 31)), (t(11, 41), t(11, 44)), (t(15, 41), t(15, 43)), (t(16, 36), t(16, 38))]),
+    ("L4", "Daily ritual", "🌅", "typed", t(10, 19), t(10, 59, 30), ("beat", 40),
+     [(t(10, 19), t(10, 29)), (t(10, 31), t(10, 59, 30))]),
+    ("L5", "Weekly sync", "📞", "calendar", t(11, 30), t(12, 15), None, [(t(11, 30), t(11, 41)), (t(11, 44), t(12, 15))]),
+    ("L6", "Release notes draft", "🎙️", "session_title", t(13, 2), t(17, 5), None,
+     [(t(13, 2), t(13, 31)), (t(13, 40), t(13, 52)), (t(14, 14), t(14, 40)), (t(14, 52), t(15, 10)), (t(15, 43), t(16, 24)),
+      (t(16, 55), t(17, 5))]),
+]
+BREAKS = [(t(10, 1), t(10, 12)), (t(11, 3), t(11, 13)), (t(12, 15), t(13, 0)), (t(13, 52), t(14, 2)), (t(15, 20), t(15, 30)),
+          (t(16, 26), t(16, 36))]
+AWAY = [(t(9, 42), t(9, 47)), (t(15, 35), t(15, 41))]
+
+
+def clip(spans, now):
+    return [{"start": a, "end": min(b, now)} for a, b in spans if a < now]
+
+
+def payload(now, active, run, review_due=None, stop=None, on_break=None):
+    lines = []
+    for lid, name, emoji, src, opened, closed, goal, segs in LINES:
+        if opened > now:
+            continue
+        ivs = clip(segs, now)
+        act = sum(i["end"] - i["start"] for i in ivs)
+        state = "done" if closed and closed <= now else "open"
+        g = None
+        if goal:
+            target = goal[1] * 60
+            g = {"kind": goal[0], "target_s": target, "progress_s": act, "left_s": target - act,
+                 "met": (act < target if state == "done" else (False if act >= target else None)) if goal[0] == "beat" else act >= target,
+                 "over": act > target}
+        app_blocks = []
+        if lid == "L4" and now > t(10, 26):
+            app_blocks = [{"start": t(10, 23), "end": t(10, 26), "bundle_id": "company.thebrowser.dia"}]
+        line = {"id": lid, "name": name, "emoji": emoji, "name_source": src, "state": state, "opened_at": opened,
+                "intervals": ivs, "app_blocks": app_blocks, "active_s": act, "elapsed_s": act * 1.3, "sessions": 2 if lid == "L3" else 1,
+                "session_ids": ["preview-a", "preview-b"] if lid == "L3" else ["preview-" + lid], "is_meeting": lid == "L5"}
+        if state == "done":
+            line["closed_at"] = closed
+        if lid == active and ivs and ivs[-1]["end"] >= now - 1:
+            line["live_stretch_s"] = ivs[-1]["end"] - ivs[-1]["start"]
+        if g:
+            line["goal"] = g
+        if lid == "L4":
+            line["average"] = {"active_s": 45 * 60, "elapsed_s": 52 * 60, "count": 14, "last_active_s": 47.5 * 60}
+        if lid == "L5" and now > t(11, 30):
+            line["meeting"] = {"line": lid, "start": t(11, 30), "end": t(12, 15), "present_s": 45 * 60, "active_s": 42 * 60,
+                               "attention": 42 / 45, "switches": []}
+        lines.append(line)
+    breaks = [{"id": i + 1, "start": a, "planned_end": b, "end": b if b <= now else None, "strict": False, "cover": True,
+               "ended_by": "timer" if b <= now else None} for i, (a, b) in enumerate(BREAKS) if a < now]
+    for b in breaks:
+        if b["end"] is None:
+            del b["end"], b["ended_by"]
+    runs = [{"n": 1, "start": t(9, 6), "end": t(10, 1), "ended_by": "break", "work_s": 2700, "due_at": t(9, 56),
+             "away_s": 300, "earned_s": 240, "overrun_s": 300, "kept_going": True},
+            {"n": 2, "start": t(10, 12), "end": min(now, t(11, 3)), "ended_by": "break" if now > t(11, 3) else "open",
+             "work_s": min(now, t(11, 3)) - t(10, 12), "due_at": t(11, 2), "away_s": 0, "earned_s": 600, "overrun_s": 0,
+             "kept_going": False}]
+    total = sum(l["active_s"] for l in lines)
+    return {
+        "preview": "synthetic: A3's sample day, never stored",
+        "now": now,
+        "day": {"id": "2026-09-26", "tz": "Asia/Bangkok", "opened_at": t(9, 4), "release_at": t(30, 0), "midnight": MID},
+        "lines": lines, "active": active, "active_cause": "latest_prompt",
+        "breaks": breaks, "away": [{"start": a, "end": b} for a, b in AWAY if a < now], "runs": runs, "run": run,
+        "stop": stop or {"needs_prompt": False, "mode": "soft", "planned_finish": t(18, 0), "finish": t(18, 0), "warning": False,
+                         "locked": False, "locked_spans": [], "pending": [], "unlocks": [], "overrun_s": max(0, now - t(18, 0)),
+                         "present_while_locked_s": 0},
+        "unlocks_this_week": 1, "review_due": review_due,
+        "totals": {"active_s": total, "present_s": total * 1.25, "switches": 23,
+                   "longest_stretch": {"line": "2026-09-26/L6", "start": t(15, 43), "end": t(16, 24), "active_s": 41 * 60,
+                                       "ended_by": "switch"},
+                   "non_session_app_s": 34 * 60, "breaks_s": sum(min(b, now) - a for a, b in BREAKS if a < now),
+                   "breaks_taken": len(breaks), "breaks_skipped": 1, "away_s": 660},
+        "settings": {"breaks": {"preset": "pomodoro", "work_s": 1500, "break_s": 300, "strict": False, "cover": True,
+                                "away_reset_s": 2400, "review_after_break": True},
+                     "enforcement": "dev", "report_start": "09:00", "report_end": "18:00"},
+        "coach": "On pace for your goal." if active == "L4" else None,
+    }
+
+
+def main():
+    if len(sys.argv) != 3:
+        print(__doc__)
+        sys.exit(2)
+    moment, out = sys.argv[1:]
+    run2 = None
+    if moment == "run":
+        now = t(10, 47, 14)
+        p = payload(now, "L4", None)
+        p["run"] = {"state": "running", "run": p["runs"][1], "to_break_s": t(11, 2) - now, "ramp": 0}
+    elif moment == "review":
+        p = payload(t(11, 13, 20), "L1", None, review_due=2)
+        p["run"] = {"state": "running", "run": None, "to_break_s": 1500, "ramp": 0}
+    elif moment == "break":
+        now = t(11, 5, 20)
+        p = payload(now, None, None)
+        b = next(x for x in p["breaks"] if "end" not in x)
+        p["run"] = {"state": "on_break", "run": p["runs"][1], "break_now": b, "ramp": 0}
+    elif moment == "report":
+        p = payload(t(18, 25), "L1", None)
+        p["run"] = {"state": "running", "run": None, "to_break_s": 600, "ramp": 0}
+    elif moment in ("lock", "question"):
+        now = t(18, 40)
+        stop = {"needs_prompt": False, "mode": "hard", "planned_finish": t(18, 0), "finish": t(18, 0), "warn_at": t(17, 50),
+                "lock_at": t(18, 10), "warning": False, "locked": True, "locked_spans": [{"start": t(18, 10), "end": now}],
+                "pending": [{"kind": "unlock", "requested_at": t(18, 38), "applies_at": t(18, 53)}], "unlocks": [],
+                "overrun_s": 600, "present_while_locked_s": 0}
+        p = payload(now, None, None, stop=stop)
+        if moment == "question":
+            stop["pending"] = []
+            p["lock_question"] = {"id": "preview-run-b", "last_checkin": t(18, 22, 4), "next_checkin": t(18, 39, 50)}
+    else:
+        print(__doc__)
+        sys.exit(2)
+    p = json.loads(json.dumps(p))
+    with open(out, "w") as f:
+        json.dump(p, f, indent=1)
+    print(f"preview payload ({moment}): {out}")
+
+
+if __name__ == "__main__":
+    main()

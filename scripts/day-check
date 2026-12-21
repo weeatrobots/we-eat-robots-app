@@ -1,0 +1,279 @@
+#!/usr/bin/env python3
+"""Real-day check for the capture core: how much of one working day the store holds.
+
+  scripts/day-check [YYYY-MM-DD]     (default: today, local time)
+
+Independently of the store, it finds the day's human prompts in the transcripts of
+the profiles in scope, then compares them with the store (opened read-only). It
+reports human prompts found, attributed by provenance, misattributed and missed; the
+day's peak number of sessions running at once; trails seen; sessions dropped by
+scope; and an exclusion audit of the store. It prints counts and session-id prefixes
+only, never titles, paths or content.
+
+A transcript folder is opened only when its name decodes, through the real directory
+tree, to existing directories that are all in scope, and the folder and each file
+resolve inside the config folder's `projects/`; decoding never lists inside a denied
+folder. A folder that decodes to a denied folder is out of scope by design. A folder
+that decodes to nothing (its directory moved or deleted) holding a file changed that
+day is unclassifiable evidence: its files are stat'ed, never opened, and they make the
+oracle incomplete. Inside a file, a record whose cwd is denied skips the whole file.
+
+Peak concurrency counts process instances (session, pid and process start), from
+first to last event, that attached through a human prompt of their own.
+
+Exit: 0 pass (oracle complete with at least one prompt, zero misses, peak of three or
+more, clean audit); 2 pending (the day is not over, capture began after it started,
+or the oracle is incomplete); 1 fail.
+"""
+import datetime
+import importlib.util
+import json
+import os
+import re
+import sqlite3
+import sys
+
+APP = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+HOME = os.path.expanduser("~")
+BASE = os.environ.get("WER_HOME") or os.path.join(HOME, "Library", "Application Support", "WeEatRobots")
+WINDOW = 2.0
+
+# The hook owns the scope rules; the check uses the same functions.
+_spec = importlib.util.spec_from_file_location("capture", os.path.join(APP, "plugin", "we-eat-robots", "hooks", "capture.py"))
+capture = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(capture)
+
+
+def folder_name(path):
+    return re.sub(r"[^A-Za-z0-9]", "-", path)
+
+
+def parse(ts):
+    try:
+        return datetime.datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except (AttributeError, ValueError):
+        return None
+
+
+class Decoder:
+    """Maps a project folder name back to existing directories, without listing denied ones."""
+
+    def __init__(self, deny):
+        self.deny = deny
+
+    def denied(self, path):
+        return any(capture.under(path, d) for d in self.deny)
+
+    LIMIT = 64
+
+    def decode(self, name):
+        """Existing directories whose folder name is `name`, and whether the search finished."""
+        found = []
+        stack = ["/"]
+        while stack:
+            if len(found) >= self.LIMIT:
+                return found, False
+            d = stack.pop()
+            enc = folder_name(d.rstrip("/")) if d != "/" else ""
+            if enc == name:
+                found.append(d)
+                continue
+            if self.denied(d):
+                found.append(d)          # reaches a denied folder: the verdict needs no listing inside it
+                continue
+            try:
+                children = os.listdir(d)
+            except OSError:
+                continue
+            for c in children:
+                p = os.path.join(d, c)
+                e = folder_name(p)
+                if (name == e or name.startswith(e + "-")) and os.path.isdir(p):
+                    stack.append(p)
+        return found, True
+
+    def verdict(self, name):
+        for d in self.deny:
+            enc = folder_name(os.path.realpath(d))
+            if name == enc or name.startswith(enc + "-"):
+                return "denied"
+        paths, complete = self.decode(name)
+        if any(self.denied(p) for p in paths):
+            return "denied"
+        if not complete:
+            return "incomplete"      # an unseen candidate could be a denied alias
+        if not paths:
+            return "undecodable"
+        return "ok"
+
+
+def main():
+    day = datetime.date.fromisoformat(sys.argv[1]) if len(sys.argv) > 1 else datetime.date.today()
+    tz = datetime.datetime.now().astimezone().tzinfo
+    start = datetime.datetime.combine(day, datetime.time(0), tz)
+    end = start + datetime.timedelta(days=1)
+    with open(os.path.join(BASE, "scope.json")) as f:
+        scope = json.load(f)
+    deny = scope["deny_paths"]
+    dec = Decoder(deny)
+
+    # 1. The day's human prompts from transcripts in scope.
+    folders = {"ok": 0, "denied": 0, "undecodable": 0, "incomplete": 0, "escapes_root": 0}
+    files_denied_record = 0
+    unclassifiable_today = 0
+    files_escaping = 0
+    prompts = {}          # uuid -> list of (session, ts, file birth)
+    roots = []
+    for c in scope["config_dirs"]:
+        conf = os.path.realpath(os.path.expanduser(c))
+        root = os.path.realpath(os.path.join(conf, "projects"))
+        if os.path.dirname(root) != conf:
+            folders["escapes_root"] += 1      # projects/ resolves outside its config folder: never listed
+            continue
+        if root not in roots:
+            roots.append(root)
+    for root in roots:
+        for name in sorted(os.listdir(root)) if os.path.isdir(root) else []:
+            folder = os.path.join(root, name)
+            if os.path.dirname(os.path.realpath(folder)) != root:
+                folders["escapes_root"] += 1
+                continue
+            v = dec.verdict(name)
+            folders[v] += 1
+            if v in ("undecodable", "incomplete"):
+                for fn in os.listdir(folder):
+                    p = os.path.join(folder, fn)
+                    if fn.endswith(".jsonl") and os.path.dirname(os.path.realpath(p)) == os.path.realpath(folder) \
+                            and datetime.datetime.fromtimestamp(os.stat(p).st_mtime, tz) >= start:
+                        unclassifiable_today += 1
+            if v != "ok":
+                continue
+            for fn in os.listdir(folder):
+                if not fn.endswith(".jsonl"):
+                    continue
+                path = os.path.join(folder, fn)
+                if os.path.dirname(os.path.realpath(path)) != os.path.realpath(folder):
+                    files_escaping += 1
+                    continue
+                if datetime.datetime.fromtimestamp(os.path.getmtime(path), tz) < start:
+                    continue
+                sid = fn[:-6]
+                found, bad = [], False
+                with open(path) as fh:
+                    for line in fh:
+                        try:
+                            rec = json.loads(line)
+                        except ValueError:
+                            continue
+                        cwd = rec.get("cwd")
+                        if cwd and dec.denied(cwd):
+                            bad = True
+                            break
+                        if rec.get("type") == "user" and (rec.get("origin") or {}).get("kind") == "human":
+                            t = parse(rec.get("timestamp"))
+                            if t and start <= t < end and rec.get("uuid"):
+                                found.append((rec["uuid"], t))
+                if bad:
+                    files_denied_record += 1
+                    continue
+                birth = os.stat(path).st_birthtime
+                for uuid, t in found:
+                    prompts.setdefault(uuid, []).append((sid, t, birth))
+    owner = {u: min(v, key=lambda x: x[2])[0] for u, v in prompts.items()}
+
+    # 2. The store, read-only.
+    db = sqlite3.connect("file:%s?mode=ro" % os.path.join(BASE, "store.sqlite"), uri=True)
+    q = lambda sql, *a: db.execute(sql, a).fetchall()
+    stored = {u: (s, p, parse(t)) for u, s, p, t in
+              q("SELECT uuid, session_id, provenance, ts FROM prompt WHERE kind = 'human'")}
+    by_prov, missed, wrong, moved = {}, [], [], []
+    for u, sid in owner.items():
+        if u not in stored:
+            missed.append((sid, min(t for _, t, _ in prompts[u])))
+            continue
+        s, p, t = stored[u]
+        by_prov[p] = by_prov.get(p, 0) + 1
+        if s != sid:
+            wrong.append(u)
+        if t != min(x for _, x, _ in prompts[u]):
+            moved.append(u)
+    # The other direction: human prompts the store dates to this day that the transcripts
+    # do not hold as human (a task notice, a headless prompt, or a record not found).
+    extra = [u for u, (_, _, t) in stored.items() if t and start <= t < end and u not in owner]
+    capture_start = parse((q("SELECT min(received_at) FROM event") or [[None]])[0][0])
+
+    # 3. Peak process instances at once: (session, pid, process start) spans that attached
+    #    through a human prompt of their own today.
+    utc = lambda x: x.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+    spans = []
+    for sid, pid, pstart, a, b in q("""
+            SELECT e.session_id, e.pid, e.process_start, min(e.ts), max(e.ts) FROM event e
+            WHERE e.agent_id IS NULL AND e.ts >= ? AND e.ts < ?
+            GROUP BY e.session_id, e.pid, e.process_start
+            HAVING sum(EXISTS (SELECT 1 FROM prompt p WHERE p.uuid = e.claimed_by AND p.kind = 'human')) > 0""",
+            utc(start), utc(end)):
+        spans.append((parse(a), parse(b)))
+    # Half-open lifetimes: on a tie a departure comes before an arrival.
+    edges = sorted([(a, 1) for a, _ in spans] + [(b, -1) for _, b in spans], key=lambda x: (x[0], x[1]))
+    peak = cur = 0
+    for _, d in edges:
+        cur += d
+        peak = max(peak, cur)
+
+    # 4. Exclusion audit of the store.
+    audit = {"sessions_out_of_scope": 0, "events_out_of_scope": 0, "long_text_values": 0}
+    for (cwd, conf) in q("SELECT cwd, config_dir FROM session"):
+        if (cwd and dec.denied(cwd)) or (conf and capture.canon(conf) not in [capture.canon(c) for c in scope["config_dirs"]]):
+            audit["sessions_out_of_scope"] += 1
+    for (cwd,) in q("SELECT DISTINCT cwd FROM event WHERE cwd IS NOT NULL"):
+        if dec.denied(cwd):
+            audit["events_out_of_scope"] += 1
+    for table, cols in (("event", "id, kind, source, reason, notification_type, agent_id, entrypoint, permission_mode, prompt_id"),
+                        ("session", "title, branch")):
+        for row in q("SELECT %s FROM %s" % (cols, table)):
+            audit["long_text_values"] += sum(1 for v in row if isinstance(v, str) and len(v) > 300)
+    drops = q("SELECT reason, origin, count(*), sum(events) FROM dropped GROUP BY reason, origin")
+
+    report = {
+        "day": day.isoformat(),
+        "transcript_folders": folders, "files_skipped_for_a_denied_record": files_denied_record,
+        "files_escaping_their_folder": files_escaping,
+        "unclassifiable_files_changed_that_day": unclassifiable_today,
+        "human_prompts": {"found": len(owner), "attributed_by_provenance": by_prov,
+                          "missed": len(missed), "attributed_to_another_session": len(wrong),
+                          "stored_with_another_time": len(moved), "stored_but_not_human_in_transcripts": len(extra)},
+        "peak_sessions_at_once": peak,
+        "dropped_sessions": [{"reason": r, "origin": o, "sessions": n, "events": e} for r, o, n, e in drops],
+        "audit": audit,
+        "capture_began": capture_start.isoformat() if capture_start else None,
+    }
+    print(json.dumps(report, indent=1))
+    for sid, t in sorted(missed, key=lambda x: x[1])[:20]:
+        print("missed: session %s at %s" % (sid[:8], t.astimezone(tz).strftime("%H:%M:%S")))
+
+    incomplete = bool(unclassifiable_today or files_escaping or folders["escapes_root"])
+    clean = not any(audit.values()) and not wrong and not moved and (incomplete or not extra)
+    if not clean:
+        print("FAIL: the exclusion audit, attribution, or the two-way prompt comparison is not clean")
+        sys.exit(1)
+    reasons = []
+    if datetime.datetime.now(tz) < end:
+        reasons.append("the day is not over")
+    if not capture_start or capture_start > start:
+        reasons.append("capture began after the day started")
+    if incomplete:
+        reasons.append("the oracle is incomplete (unclassifiable or escaping transcript files)")
+    if not owner:
+        reasons.append("no human prompt found")
+    if reasons:
+        print("PENDING: " + "; ".join(reasons))
+        sys.exit(2)
+    if not missed and peak >= 3:
+        print("PASS")
+        sys.exit(0)
+    print("FAIL")
+    sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

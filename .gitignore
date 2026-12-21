@@ -1,0 +1,12 @@
+.build/
+.swiftpm/
+__pycache__/
+dist/
+output/
+.DS_Store
+
+# A build setting of your own (scripts/buildsetting.py)
+build.local.env
+
+# Scratch files from Compound Engineering skills
+.context/compound-engineering/

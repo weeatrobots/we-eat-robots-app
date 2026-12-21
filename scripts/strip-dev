@@ -1,0 +1,216 @@
+#!/usr/bin/env python3
+"""Runs the strip app and its own collector in a throwaway home, beside the live
+collector and never touching it.
+
+  strip-dev start [--home DIR] [--no-app] [--settings FILE]
+  strip-dev status
+  strip-dev cli <wer args...>      the CLI against the dev collector
+  strip-dev render <state> <out.png>    a still of the dev Day (rest, retracted, expanded,
+                                        prompt, cover, review, report)
+  strip-dev stop [collector|app]        stop everything, or only the one named
+
+The home (default /tmp/fs46-dev, or STRIP_DEV_HOME; short, since a Unix socket path
+must stay under 104 bytes) gets a scope whose only config folder is
+empty, so no Claude Code session is read: lines come from the CLI and the strip. The
+collector still samples real presence (the no-permission idle counters) and the
+frontmost app's bundle id into the throwaway store. Each process is recorded the moment
+it is started, with its pid, start time and executable path; `stop` signals a pid only
+when all three still match exactly, so a reused pid is never touched, and keeps on
+record whatever it could not stop. Both refuse the live home; the live collector's
+socket, binaries and store are not opened. Nothing is deleted.
+"""
+import json
+import os
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+
+APP = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+LIVE = os.path.expanduser("~/Library/Application Support/WeEatRobots")
+DEFAULT_HOME = "/tmp/fs46-dev"
+
+
+def fail(msg):
+    sys.exit(f"strip-dev: {msg}")
+
+
+def home_arg(argv):
+    if "--home" in argv:
+        i = argv.index("--home")
+        return os.path.realpath(argv[i + 1])
+    return os.path.realpath(os.environ.get("STRIP_DEV_HOME", DEFAULT_HOME))
+
+
+def record_path(home):
+    return os.path.join(home, "dev-processes.json")
+
+
+def identity(pid):
+    """Start time and executable path of a live pid, or None."""
+    lstart = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    exe = subprocess.run(["ps", "-o", "comm=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    if not lstart or not exe:
+        return None
+    return {"lstart": " ".join(lstart.split()), "exe": exe}
+
+
+def bin_dir():
+    subprocess.run(["swift", "build", "-c", "release", "--package-path", APP], check=True, stdout=subprocess.DEVNULL)
+    return subprocess.run(["swift", "build", "-c", "release", "--package-path", APP, "--show-bin-path"],
+                          check=True, capture_output=True, text=True).stdout.strip()
+
+
+def env_for(home):
+    return dict(os.environ, WER_HOME=home)
+
+
+def refuse_live(home):
+    if os.path.realpath(home) == os.path.realpath(LIVE):
+        fail("refusing the live home")
+
+
+def save_record(home, rec):
+    """Written after every spawn, atomically, so teardown always knows what it owns."""
+    tmp = record_path(home) + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump({"home": home, "processes": rec}, f, indent=2)
+    os.replace(tmp, record_path(home))
+
+
+def ping(home):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(2)
+    try:
+        s.connect(os.path.join(home, "capture.sock"))
+        s.sendall(b'{"cmd":"ping"}\n')
+        s.shutdown(socket.SHUT_WR)
+        data = b""
+        while True:
+            c = s.recv(4096)
+            if not c:
+                break
+            data += c
+        return json.loads(data).get("ok") is True
+    except (OSError, ValueError):
+        return False
+    finally:
+        s.close()
+
+
+def start(argv):
+    home = home_arg(argv)
+    refuse_live(home)
+    if os.path.exists(record_path(home)):
+        fail(f"{home} has a run on record; `strip-dev stop` first")
+    if len(os.path.join(home, "capture.sock").encode()) >= 104:
+        fail(f"{home} is too long for a Unix socket path (104 bytes); pick a shorter --home")
+    os.makedirs(os.path.join(home, "empty-config", "sessions"), exist_ok=True)
+    with open(os.path.join(home, "scope.json"), "w") as f:
+        json.dump({"version": 1, "config_dirs": [os.path.join(home, "empty-config")],
+                   "deny_paths": [os.path.expanduser("~/Projects/Example")]}, f)
+    if "--settings" in argv:
+        shutil.copy(argv[argv.index("--settings") + 1], os.path.join(home, "settings.json"))
+    bins = bin_dir()
+    rec = []
+    log = open(os.path.join(home, "dev.log"), "a")
+
+    def spawn(name, exe):
+        p = subprocess.Popen([exe], env=env_for(home), stdout=log, stderr=log, stdin=subprocess.DEVNULL,
+                             start_new_session=True)
+        ident = identity(p.pid)
+        if ident is None:
+            fail(f"{name} (pid {p.pid}) exited at once; see {home}/dev.log")
+        rec.append({"name": name, "pid": p.pid, "exe_path": exe, **ident})
+        save_record(home, rec)
+        print(f"started {name} pid {p.pid} at {ident['lstart']}")
+        return p
+
+    cap = spawn("collector", os.path.join(bins, "wer-capture"))
+    for _ in range(50):
+        if ping(home):
+            break
+        if cap.poll() is not None:
+            fail(f"the collector exited; see {home}/dev.log (the record is kept for `stop`)")
+        time.sleep(0.1)
+    else:
+        fail(f"the collector does not answer ping; see {home}/dev.log; run `strip-dev stop`")
+    if "--no-app" not in argv:
+        spawn("app", os.path.join(bins, "WeEatRobots"))
+    print(f"home {home}; log {home}/dev.log")
+
+
+def stop(argv):
+    home = home_arg(argv)
+    refuse_live(home)
+    path = record_path(home)
+    if not os.path.exists(path):
+        print("no run on record")
+        return
+    rec = json.load(open(path))
+    only = [a for a in argv if a in ("collector", "app")]
+    left = [r for r in rec["processes"] if only and r["name"] not in only]
+    for r in reversed(rec["processes"]):
+        if only and r["name"] not in only:
+            continue
+        now = identity(r["pid"])
+        if now is None:
+            print(f"{r['name']} pid {r['pid']}: already gone")
+            continue
+        if now["lstart"] != r["lstart"] or now["exe"] != r["exe_path"]:
+            print(f"{r['name']} pid {r['pid']}: identity changed ({now}); not signalled")
+            left.append(r)
+            continue
+        os.kill(r["pid"], signal.SIGTERM)
+        for _ in range(30):
+            if identity(r["pid"]) is None:
+                break
+            time.sleep(0.1)
+        gone = identity(r["pid"]) is None
+        print(f"{r['name']} pid {r['pid']}: " + ("stopped" if gone else "STILL RUNNING"))
+        if not gone:
+            left.append(r)
+    if left:
+        save_record(home, left)
+        if not only:
+            fail("some processes were not stopped; they stay on record")
+        return
+    os.remove(path)
+
+
+def status(argv):
+    home = home_arg(argv)
+    path = record_path(home)
+    if not os.path.exists(path):
+        print("no run on record")
+        return
+    for r in json.load(open(path))["processes"]:
+        now = identity(r["pid"])
+        same = now is not None and now["lstart"] == r["lstart"] and now["exe"] == r["exe_path"]
+        print(f"{r['name']} pid {r['pid']}: " + ("running" if same else "gone or reused"))
+
+
+def cli(argv):
+    home = home_arg(argv)
+    args = [a for i, a in enumerate(argv) if a != "--home" and (i == 0 or argv[i - 1] != "--home")]
+    bins = subprocess.run(["swift", "build", "-c", "release", "--package-path", APP, "--show-bin-path"],
+                          check=True, capture_output=True, text=True).stdout.strip()
+    sys.exit(subprocess.run([os.path.join(bins, "wer"), *args], env=env_for(home)).returncode)
+
+
+def render(argv):
+    home = home_arg(argv)
+    args = [a for i, a in enumerate(argv) if a != "--home" and (i == 0 or argv[i - 1] != "--home")]
+    bins = subprocess.run(["swift", "build", "-c", "release", "--package-path", APP, "--show-bin-path"],
+                          check=True, capture_output=True, text=True).stdout.strip()
+    sys.exit(subprocess.run([os.path.join(bins, "WeEatRobots"), "--render", *args], env=env_for(home)).returncode)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
+        print(__doc__)
+        sys.exit(0)
+    cmd, rest = sys.argv[1], sys.argv[2:]
+    {"start": start, "stop": stop, "status": status, "cli": cli, "render": render}.get(cmd, lambda _: fail(f"unknown {cmd}"))(rest)

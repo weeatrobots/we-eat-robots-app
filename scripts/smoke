@@ -1,0 +1,227 @@
+#!/usr/bin/env python3
+"""Smoke test of the built collector and CLI in a throwaway home.
+
+Starts `wer-capture` with WER_HOME in a temporary folder whose scope
+allows only a temporary config folder (so the registry scan sees no real session),
+sends hook lines through the real hook, checks `wer status`, opens, selects,
+merges and closes lines by hand and reads the Day back, disconnects a client before
+its reply (the collector must survive SIGPIPE), and stops it.
+
+Run: scripts/smoke   (builds release first)
+"""
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+APP = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+HOOK = os.path.join(APP, "plugin", "we-eat-robots", "hooks", "capture.py")
+
+
+def check(cond, what):
+    print(("ok    " if cond else "FAIL  ") + what)
+    if not cond:
+        sys.exit(1)
+
+
+def main():
+    subprocess.run(["swift", "build", "-c", "release", "--package-path", APP], check=True,
+                   stdout=subprocess.DEVNULL)
+    bindir = subprocess.run(["swift", "build", "-c", "release", "--package-path", APP, "--show-bin-path"],
+                            check=True, capture_output=True, text=True).stdout.strip()
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = os.path.realpath(tmp)
+        home = os.path.join(tmp, "fs")
+        config = os.path.join(tmp, "config")
+        repo = os.path.join(tmp, "repo")
+        deny = os.path.join(tmp, "Private")
+        for d in (home, os.path.join(config, "sessions"), repo, deny):
+            os.makedirs(d)
+        with open(os.path.join(home, "scope.json"), "w") as f:
+            json.dump({"version": 1, "config_dirs": [config], "deny_paths": [deny]}, f)
+        env = dict(os.environ, WER_HOME=home)
+        log = open(os.path.join(tmp, "capture.log"), "w")
+        cap = subprocess.Popen([os.path.join(bindir, "wer-capture")], env=env, stdout=log, stderr=log)
+        sock = os.path.join(home, "capture.sock")
+        for _ in range(50):
+            if os.path.exists(sock):
+                break
+            time.sleep(0.1)
+        check(os.path.exists(sock), "collector listening")
+        check(oct(os.stat(sock).st_mode & 0o777) == "0o600", "socket mode 0600")
+
+        def hook(payload):
+            e = dict(env, CLAUDE_CONFIG_DIR=config)
+            subprocess.run(["/usr/bin/python3", HOOK], input=json.dumps(payload).encode(), env=e, check=True)
+
+        hook({"hook_event_name": "SessionStart", "session_id": "smoke-1", "cwd": repo, "source": "startup"})
+        hook({"hook_event_name": "UserPromptSubmit", "session_id": "smoke-1", "cwd": repo, "prompt": "SECRET"})
+        hook({"hook_event_name": "UserPromptSubmit", "session_id": "work-1", "cwd": os.path.join(deny, "x")})
+        check(not os.path.exists(os.path.join(home, "spool", "events.jsonl")), "nothing spooled while the collector is up")
+
+        # A client that sends status and leaves at once.
+        for _ in range(5):
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.connect(sock)
+            s.sendall(b'{"cmd":"status"}\n')
+            s.shutdown(socket.SHUT_WR)
+            s.close()
+        time.sleep(0.5)
+        check(cap.poll() is None, "collector alive after clients left before their replies")
+
+        out = subprocess.run([os.path.join(bindir, "wer"), "status", "--json"], env=env, capture_output=True, text=True)
+        check(out.returncode == 0, "wer status answers")
+        st = json.loads(out.stdout)
+        check(st["today"]["sessions"] == 1, "one in-scope session today")
+        dropped = {(d["reason"], d["origin"]): d["sessions"] for d in st["dropped_sessions"]}
+        check(dropped.get(("deny_path", "hook")) == 1, "the denied session counted as dropped by the hook")
+        check("SECRET" not in out.stdout, "no prompt text in status")
+
+        # Phase 3: lines by hand through the CLI, the Day in status and in `day --json`.
+        def cli(*a):
+            return subprocess.run([os.path.join(bindir, "wer"), *a], env=env, capture_output=True, text=True)
+        check(cli("line", "open", "Smoke", "line").returncode == 0, "line open answers")
+        check(cli("line", "open", "Second").returncode == 0, "a second line opens")
+        st = json.loads(cli("status", "--json").stdout)
+        day = st["day"]
+        check(day.get("open") is True and [l["name"] for l in day["lines"]] == ["Smoke line", "Second"], "status shows the Day's lines")
+        check(day["active"] == "L2", "a line opened by hand is active")
+        check(cli("line", "select", "L1").returncode == 0 and json.loads(cli("status", "--json").stdout)["day"]["active"] == "L1",
+              "select makes L1 active")
+        check(cli("line", "merge", "L2", "L1").returncode == 0, "merge answers")
+        bad = cli("line", "select", "L9")
+        check(bad.returncode == 1 and "no line L9" in bad.stderr, "an unknown line fails loudly")
+        check(cli("line", "done").returncode == 0, "done closes the active line")
+        d = json.loads(cli("day", "--json").stdout)
+        check([l["state"] for l in d["lines"]] == ["done", "merged"], "day --json carries line states")
+        check(d["checks"]["overlapping_intervals"] == 0, "no overlapping active intervals")
+        check(set(d["day"]["policy"]) >= {"present_s", "release_hour", "day_label"}, "the Day's frozen policy is exported")
+        check("SECRET" not in json.dumps(d), "no prompt text in the export")
+
+        # Phases 4 to 6: names, goals, the stop, breaks and the strip's state.
+        check(cli("line", "open", "🌅 Ritual").returncode == 0, "a third line opens")
+        check(cli("line", "rename", "L3", "🌅 Daily ritual").returncode == 0, "rename answers")
+        check(cli("goal", "set", "L3", "beat", "30").returncode == 0, "a goal to beat is set")
+        check(cli("goal", "set", "day", "focus", "45").returncode == 0, "a Day focus goal is set")
+        bad = cli("goal", "set", "day", "beat", "30")
+        check(bad.returncode == 1 and "focus goal" in bad.stderr, "a Day goal other than focus fails loudly")
+        check(cli("stop", "set", "hard", "23:59").returncode == 0, "the finish is set")
+        bad = cli("stop", "unlock")
+        check(bad.returncode == 1 and "not locked" in bad.stderr, "an unlock without a lock fails loudly")
+        bad = cli("break", "keep")
+        check(bad.returncode == 1 and "rest take" in bad.stderr, "the run model's break command names the new one")
+        bad = cli("rest", "keep")
+        check(bad.returncode == 1 and "no nudge is raised" in bad.stderr, "keep going without a nudge fails loudly")
+        bad = cli("add", "--from", "2000-01-01T00:00:00Z", "--to", "2000-01-01T00:10:00Z", "--name", "Paper")
+        check(bad.returncode == 1 and ("frozen" in bad.stderr or "inside the open Day" in bad.stderr),
+              "a block outside the open Day fails loudly")
+        strip = json.loads(cli("strip").stdout)
+        line = next(l for l in strip["lines"] if l["id"] == "L3")
+        check(line["name"] == "Daily ritual" and line["emoji"] == "🌅", "the strip names the line and its emoji")
+        check(line["goal"]["kind"] == "beat" and line["goal"]["target_s"] == 1800, "the strip carries the goal")
+        check(strip["stop"]["mode"] == "hard" and strip["stop"]["locked"] is False, "the strip carries the stop")
+        check(strip["active"] == "L3" and strip["day_goal"]["kind"] == "focus", "the strip carries the active line and Day goal")
+        check(strip["settings"]["enforcement"] == "dev", "covers default to dev enforcement")
+        check("SECRET" not in json.dumps(strip), "no prompt text in the strip")
+        # The interval model: the flow in the strip, an interval by hand, and the settings.
+        flow = strip["flow"]
+        check(flow["moment"] == "home" and flow["rest"]["ratio"] == 5 and flow["rest"]["strong_s"] == 1200,
+              "the strip carries the flow: Home, and the rest policy")
+        check([t["id"] for t in flow["tasks"]] == ["L1", "L3"] and flow["tasks"][0]["done"] is True, "the flow lists the Day's tasks")
+        bad = cli("interval", "start", "timebox", "25", "--line", "L1")
+        check(bad.returncode == 1 and "not open" in bad.stderr, "an interval on a done line fails loudly")
+        check(cli("interval", "start", "sprint", "20", "--line", "L3").returncode == 0, "a Sprint starts on L3")
+        flow = json.loads(cli("flow", "--json").stdout)
+        check(flow["moment"] == "running" and flow["interval"]["mode"] == "sprint" and flow["interval"]["line"] == "L3",
+              "the flow shows the running Sprint")
+        bad = cli("interval", "start", "sprint", "5")
+        check(bad.returncode == 1 and "an interval is running" in bad.stderr, "a second interval fails loudly")
+        check("moment running" in cli("flow").stdout, "`wer flow` prints the moment")
+        check(cli("interval", "end").returncode == 0, "End ends the Sprint")
+        flow = json.loads(cli("flow", "--json").stdout)
+        check(flow["moment"] == "home" and flow["home_variant"] == "after_interval" and flow["last_interval"]["ended_by"] == "end",
+              "the flow is Home after the interval")
+        check(cli("flow", "opened").returncode == 0, "the island's opening is recorded")
+        got = cli("settings", "get")
+        check(got.returncode == 0 and "rest.grace_s = 45" in got.stdout and "rest.way_out = true" in got.stdout,
+              "the settings read with their defaults")
+        check(cli("settings", "set", "rest.grace_s", "30").returncode == 0 and "rest.grace_s = 30" in cli("settings", "get").stdout,
+              "a setting is written and read back")
+        bad = cli("settings", "set", "rest.ratio", "4")
+        check(bad.returncode == 1 and "unknown setting" in bad.stderr, "an unknown setting fails loudly")
+        # The Force Quit question: a hard lock, a reopening (a new app instance), a Yes.
+        def req(obj):
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.connect(sock)
+            s.sendall((json.dumps(obj) + "\n").encode())
+            s.shutdown(socket.SHUT_WR)
+            data = b""
+            while True:
+                c = s.recv(65536)
+                if not c:
+                    break
+                data += c
+            s.close()
+            return json.loads(data)
+        past = time.strftime("%H:%M", time.localtime(time.time() - 11 * 60))
+        check(cli("stop", "set", "hard", past).returncode == 0, "the hard finish moves earlier")
+        first = req({"cmd": "strip", "client": {"instance": "smoke-run-a", "pid": 1}})
+        check(first["stop"]["locked"] is True and first.get("lock_question") is None, "locked; the first run asks nothing")
+        time.sleep(1.1)
+        second = req({"cmd": "strip", "client": {"instance": "smoke-run-b", "pid": 2}})
+        q = second.get("lock_question") or {}
+        check(q.get("id") == "smoke-run-b", "a reopening inside the lock asks")
+        no_answer = req({"cmd": "stop", "action": "answer", "gap": "smoke-run-a", "day": second["day"]["id"], "answer": "yes"})
+        check("error" in no_answer, "a Yes for a gap that is not the question fails")
+        yes = req({"cmd": "stop", "action": "answer", "gap": "smoke-run-b", "day": second["day"]["id"], "answer": "yes"})
+        check(yes.get("ok") is True, "the Yes is recorded")
+        after = req({"cmd": "strip", "client": {"instance": "smoke-run-b", "pid": 2}})
+        unlocks = after["stop"]["unlocks"]
+        check(after["stop"]["locked"] is False and [u.get("provenance") for u in unlocks] == ["self_report"]
+              and unlocks[0]["method"] == "force_quit" and "cause unknown" in unlocks[0]["evidence"],
+              "one self-reported force_quit unlock, its evidence cause unknown")
+        again = req({"cmd": "stop", "action": "answer", "gap": "smoke-run-b", "day": second["day"]["id"], "answer": "yes"})
+        check(again.get("ok") is True and len(req({"cmd": "strip"})["stop"]["unlocks"]) == 1, "a repeated Yes adds nothing")
+        d = json.loads(cli("day", "--json").stdout)
+        check([a["answer"] for a in d.get("lock_answers", [])] == ["yes"], "the export carries the answer")
+
+        # A shutdown stops only the collector it names, with every field well formed.
+        me = req({"cmd": "version"})
+        for expect in [None, {"build": 123, "pid": "not-a-pid", "started_at": [], "home": 123},
+                       dict(me, pid=True), dict(me, pid=me["pid"] + 0.5), dict(me, pid=me["pid"] + 1)]:
+            r = req({"cmd": "shutdown"} if expect is None else {"cmd": "shutdown", "expect": expect})
+            check("error" in r and req({"cmd": "ping"}).get("ok") is True,
+                  f"a shutdown naming {'nothing' if expect is None else 'a malformed or other collector'} is refused")
+        check(d["format"] == 2 and {"runs", "breaks", "stop", "goals", "meetings", "corrections"} <= set(d), "the export carries format 2")
+
+        cap.terminate()
+        cap.wait(timeout=5)
+        check(not os.path.exists(sock), "socket removed on stop")
+        down = subprocess.run([os.path.join(bindir, "wer"), "status"], env=env, capture_output=True, text=True)
+        check(down.returncode == 1 and "not running" in down.stderr, "status fails loudly when the collector is down")
+
+        hook({"hook_event_name": "Stop", "session_id": "smoke-1", "cwd": repo})
+        hook({"hook_event_name": "Stop", "session_id": "work-1", "cwd": os.path.join(deny, "x")})
+        with open(os.path.join(home, "spool", "events.jsonl")) as f:
+            spooled = [json.loads(l) for l in f]
+        check([r["session_id"] for r in spooled] == ["smoke-1"], "offline: only the in-scope line spooled")
+
+        cap = subprocess.Popen([os.path.join(bindir, "wer-capture")], env=env, stdout=log, stderr=log)
+        time.sleep(1.0)
+        out = subprocess.run([os.path.join(bindir, "wer"), "status", "--json"], env=env, capture_output=True, text=True)
+        st = json.loads(out.stdout)
+        check(st["collector"]["spool_backlog"] == 0, "spool drained on restart")
+        rows = subprocess.run(["sqlite3", os.path.join(home, "store.sqlite"),
+                               "SELECT provenance, count(*) FROM event GROUP BY provenance ORDER BY 1"],
+                              capture_output=True, text=True).stdout.split()
+        check(rows == ["hook|2", "spool|1"], "events by provenance: 2 hook, 1 spool")
+        cap.terminate()
+        cap.wait(timeout=5)
+    print("smoke: all checks passed")
+
+
+if __name__ == "__main__":
+    main()

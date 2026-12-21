@@ -1,0 +1,333 @@
+#!/usr/bin/env python3
+"""Phase 3 real-day check: the Day's export against Tim's work log and the raw store.
+
+  scripts/day-check-3 <day id>            a released Day, from its export file
+  scripts/day-check-3 <day id> --live     the open Day, from the collector (never PASS)
+
+The concept's condition: for one working day, every switch stamped in the work log
+falls within 2 minutes of a change of active line in the export, no two active
+intervals overlap, and no break or Away minute appears in any line's elapsed.
+
+Work log (`worklog/<day id>.txt` beside the store; see scripts/worklog): lines
+`HH:MM[:SS] <entry>` in the Day's local time. `start` and `end` declare the period in
+which every switch between lines was logged; any other entry is a switch whose target
+is a line id (`L3`), a line's exact name, or `none`. An entry matches when the export
+records the active line changing to that target within 120 s of the stamp; a change
+to any other line does not count.
+
+Independently of the ledger, Present time is recomputed from the store's raw spans
+(read-only) under the Day's frozen policy, and each active interval and each line's
+elapsed is checked against it, with lock, display sleep and breaks excluded.
+
+Exit 0 PASS: a released Day, a declared period with at least one entry, every entry
+resolved and matched, no pending prompts, both independent checks clean.
+Exit 2 PENDING: missing log or period, unresolved or ambiguous target, an entry
+outside the period, an open Day, or pending prompts; the missing evidence is named.
+Exit 1 FAIL: a resolved entry with no matching change, an overlap, or time outside
+Present inside an interval or an elapsed.
+It prints line ids, times and counts; never titles or content beyond line names.
+"""
+import datetime
+import json
+import os
+import re
+import socket
+import sqlite3
+import sys
+
+BASE = os.environ.get("WER_HOME") or os.path.join(
+    os.path.expanduser("~"), "Library", "Application Support", "WeEatRobots")
+MATCH_S = 120
+EPSILON_S = 1e-3          # raw intervals against raw spans
+ROUNDING_S = 0.5 + 1e-6   # the export rounds elapsed to whole seconds
+
+
+def ts(s):
+    return datetime.datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
+
+
+def norm(spans):
+    out = []
+    for a, b in sorted(x for x in spans if x[1] > x[0]):
+        if out and a <= out[-1][1]:
+            out[-1][1] = max(out[-1][1], b)
+        else:
+            out.append([a, b])
+    return out
+
+
+def total(spans):
+    return sum(b - a for a, b in spans)
+
+
+def inter(x, y):
+    out, i, j = [], 0, 0
+    while i < len(x) and j < len(y):
+        a, b = max(x[i][0], y[j][0]), min(x[i][1], y[j][1])
+        if b > a:
+            out.append([a, b])
+        if x[i][1] < y[j][1]:
+            i += 1
+        else:
+            j += 1
+    return out
+
+
+def minus(x, y):
+    out = []
+    for a, b in x:
+        pieces = [[a, b]]
+        for c, d in y:
+            nxt = []
+            for p, q in pieces:
+                if d <= p or c >= q:
+                    nxt.append([p, q])
+                else:
+                    if c > p:
+                        nxt.append([p, c])
+                    if d < q:
+                        nxt.append([d, q])
+            pieces = nxt
+        out += pieces
+    return norm(out)
+
+
+LOCAL_TZ = None
+
+
+def clock(t):
+    return datetime.datetime.fromtimestamp(t, LOCAL_TZ).strftime("%H:%M:%S")
+
+
+def ask_live(day_id):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(30)
+    s.connect(os.path.join(BASE, "capture.sock"))
+    s.sendall((json.dumps({"cmd": "day", "id": day_id}) + "\n").encode())
+    s.shutdown(socket.SHUT_WR)
+    data = b""
+    while True:
+        c = s.recv(65536)
+        if not c:
+            break
+        data += c
+    obj = json.loads(data)
+    if "error" in obj:
+        sys.exit(f"day-check-3: {obj['error']}")
+    return obj
+
+
+def present_from_store(db, policy, window, day_locked=()):
+    """Present seconds from raw spans, written apart from the ledger's code. Taken
+    breaks come from the raw break table; the hard stop's lock from the export."""
+    rows = db.execute("SELECT kind, start_at, end_at FROM presence_span").fetchall()
+    by = {}
+    for kind, a, b in rows:
+        by.setdefault(kind, []).append([ts(a), ts(b)])
+    try:
+        for a, b, planned in db.execute("SELECT start_at, end_at, planned_end_at FROM rest_break").fetchall():
+            by.setdefault("break", []).append([ts(a), ts(b or planned)])
+    except sqlite3.OperationalError:
+        pass   # a store from before phase 5
+    by.setdefault("locked", []).extend([list(x) for x in day_locked])
+    threshold = policy["present_s"]
+    widened = norm([[a, b + threshold] for a, b in by.get("input", [])])
+    keys = sorted(a for a, _ in by.get("key", []))
+    mask = []
+    for w, _ in by.get("wake", []):
+        first = next((k for k in keys if k >= w), float("inf"))
+        mask.append([w, first])
+    blocked = norm(by.get("locked", []) + by.get("display_sleep", []) + by.get("break", []) + mask)
+    present = inter(minus(widened, blocked), [list(window)])
+    breaks = inter(norm(by.get("break", [])), [list(window)])
+    rest = norm(by.get("locked", []) + by.get("break", []))
+    return present, breaks, rest
+
+
+def parse_log(path, tzname, window):
+    from zoneinfo import ZoneInfo
+    tz = ZoneInfo(tzname)
+    entries, starts, ends, bad = [], [], [], []
+    with open(path) as f:
+        raw_lines = f.readlines()
+    for n, raw in enumerate(raw_lines, 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = re.match(r"^(\d{1,2}):(\d{2})(?::(\d{2}))?\s+(.+)$", line)
+        if not m:
+            bad.append(f"line {n}: not 'HH:MM[:SS] <entry>'")
+            continue
+        h, mi, se, what = int(m[1]), int(m[2]), int(m[3] or 0), m[4].strip()
+        # the instant with that local time inside the Day, opened_at to release
+        # inclusive; `end` takes the later one when both fit
+        release = datetime.datetime.fromtimestamp(window[2], tz)
+        base = release.replace(hour=h, minute=mi, second=se, microsecond=0)
+        fits = [c.timestamp() for c in (base, base - datetime.timedelta(days=1))
+                if window[0] <= c.timestamp() <= window[2]]
+        if not fits:
+            bad.append(f"line {n}: {m[1]}:{m[2]} is outside the Day")
+            continue
+        t = max(fits) if what.lower() == "end" else min(fits)
+        if what.lower() == "start":
+            starts.append(t)
+        elif what.lower() == "end":
+            ends.append(t)
+        else:
+            entries.append((n, t, what))
+    return entries, starts, ends, bad
+
+
+def main():
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    live = "--live" in sys.argv
+    if len(args) != 1:
+        print(__doc__.strip())
+        sys.exit(2)
+    day_id = args[0]
+    db = sqlite3.connect(f"file:{os.path.join(BASE, 'store.sqlite')}?mode=ro", uri=True)
+    row = db.execute("SELECT released_at, export_path FROM day WHERE id = ?", (day_id,)).fetchone()
+    if row is None:
+        sys.exit(f"day-check-3: no Day {day_id} in the store")
+    released, export_path = row
+    pending, fails, notes = [], [], []
+    if live:
+        export = ask_live(day_id)
+        pending.append("the Day is read live from the collector (--live), not from its released export")
+    elif not released:
+        print(f"PENDING: Day {day_id} is not released yet; rerun after release or with --live for a progress report")
+        sys.exit(2)
+    elif not export_path or not os.path.exists(export_path):
+        print(f"PENDING: Day {day_id} is released but its export file is missing ({export_path})")
+        sys.exit(2)
+    else:
+        with open(export_path) as f:
+            export = json.load(f)
+
+    meta = export["day"]
+    global LOCAL_TZ
+    from zoneinfo import ZoneInfo
+    LOCAL_TZ = ZoneInfo(meta["tz"])
+    policy = meta["policy"]
+    window = (ts(meta["opened_at"]), ts(meta["computed_until"]), ts(meta["release_at"]))
+    lines = {l["id"]: l for l in export["lines"]}
+    intervals = [(ts(i["start"]), ts(i["end"]), i["line"]) for i in export["intervals"]
+                 if i.get("resolution") != "manual_add"]
+    manual = [(ts(i["start"]), ts(i["end"]), i["line"]) for i in export["intervals"]
+              if i.get("resolution") == "manual_add"]
+    day_locked = [(s["start"], s["end"]) for s in (export.get("stop") or {}).get("locked_spans", [])]
+    switches = [(ts(s["at"]), s["to"]) for s in export["switches"]]
+    print(f"Day {day_id} ({meta['tz']}), {meta['opened_at']} to {meta['computed_until']}; "
+          f"{len(lines)} lines, {len(intervals)} active intervals, {len(switches)} changes of active line")
+
+    # Independent checks from the raw store.
+    present, breaks, rest = present_from_store(db, policy, window[:2], day_locked)
+    srt = sorted(intervals + manual)
+    overlaps = [(a, b) for a, b in zip(srt, srt[1:]) if b[0] < a[1] - 1e-6]
+    if overlaps:
+        fails.append(f"{len(overlaps)} overlapping active interval pair(s), first at "
+                     + clock(overlaps[0][1][0]))
+    outside = total(minus(norm([[a, b] for a, b, _ in intervals]), present))
+    if outside > EPSILON_S:
+        fails.append(f"{outside:.0f} s of active intervals lie outside Present (Away, lock, sleep or break)")
+    # Work logged by hand may stand in for Away, never for a break or a lock.
+    manual_rest = total(inter(norm([[a, b] for a, b, _ in manual]), rest))
+    if manual_rest > EPSILON_S:
+        fails.append(f"{manual_rest:.0f} s of logged work lie inside a break or a lock")
+    for lid, l in lines.items():
+        spans = norm([[ts(s["start"]), ts(s["end"])] for s in l["open_spans"]])
+        # a line's elapsed also holds active time moved or logged onto it
+        own = norm([[a, b] for a, b, x in intervals + manual if x == lid])
+        indep = total(norm(inter(spans, present) + own))
+        if l["elapsed_s"] > indep + ROUNDING_S:
+            fails.append(f"{lid}: elapsed {l['elapsed_s']:.0f} s exceeds Present while open ({indep:.0f} s)")
+        elif abs(l["elapsed_s"] - indep) > ROUNDING_S:
+            fails.append(f"{lid}: elapsed {l['elapsed_s']:.0f} s disagrees with the raw spans ({indep:.0f} s)")
+    print(f"independent: present {total(present):.0f} s; overlaps {len(overlaps)}; active outside Present {outside:.0f} s")
+    notes.append(f"breaks in the Day: {len(breaks)}" if breaks else
+                 "breaks: none taken in the Day; break exclusion is not exercised by it")
+
+    if export.get("pending_prompts"):
+        pending.append(f"{len(export['pending_prompts'])} prompt(s) pending reconciliation")
+
+    # Work log.
+    log = os.path.join(BASE, "worklog", f"{day_id}.txt")
+    if not os.path.exists(log):
+        pending.append(f"no work log at {log}")
+    else:
+        entries, starts, ends, bad = parse_log(log, meta["tz"], window)
+        for b in bad:
+            pending.append(f"work log {b}")
+        if len(starts) != 1 or len(ends) != 1 or starts[0] >= ends[0]:
+            pending.append(f"work log needs exactly one 'start' before one 'end' (found {len(starts)} start, {len(ends)} end)")
+            period = None
+        elif starts[0] < window[0] or ends[0] > window[1]:
+            pending.append(f"declared period {clock(starts[0])} to {clock(ends[0])} reaches outside the Day's computed span "
+                           f"({clock(window[0])} to {clock(window[1])})")
+            period = None
+        else:
+            period = (starts[0], ends[0])
+        if not entries:
+            pending.append("work log has no switch entries")
+        names = {}
+        for lid, l in lines.items():
+            names.setdefault(l["name"].lower(), []).append(lid)
+        resolved = []
+        for n, t, what in entries:
+            stamp = clock(t)
+            if what.lower() == "none":
+                target = None
+            elif re.fullmatch(r"[Ll]\d+", what) and what.upper() in lines:
+                target = what.upper()
+            elif len(names.get(what.lower(), [])) == 1:
+                target = names[what.lower()][0]
+            else:
+                found = len(names.get(what.lower(), []))
+                pending.append(f"work log line {n} ({stamp}): target '{what}' "
+                               + ("matches several lines" if found > 1 else "matches no line"))
+                continue
+            if period and not (period[0] <= t <= period[1]):
+                pending.append(f"work log line {n} ({stamp}): outside the declared period")
+                continue
+            resolved.append((n, t, target))
+        # Each entry needs its own change: entries and changes to the same target are
+        # paired one to one. Each entry's window is [t - 120, t + 120]; taking entries
+        # by the end of their window and giving each the earliest free change inside
+        # it pairs as many as any assignment can.
+        matched_changes = set()
+        for n, t, target in sorted(resolved, key=lambda e: e[1]):
+            cands = [i for i, (a, to) in enumerate(switches)
+                     if to == target and abs(a - t) <= MATCH_S and i not in matched_changes]
+            if cands:
+                i = min(cands, key=lambda i: switches[i][0])
+                matched_changes.add(i)
+                print(f"  {clock(t)} {target or 'none'}: matched, {abs(switches[i][0] - t):.0f} s from the change")
+            else:
+                near = min(((abs(a - t), to) for a, to in switches), default=None)
+                fails.append(f"work log line {n} ({clock(t)}) {target or 'none'}: no unpaired change to it within {MATCH_S} s"
+                             + (f" (nearest change: to {near[1]}, {near[0]:.0f} s away)" if near else ""))
+        if period:
+            unlogged = [(a, to) for i, (a, to) in enumerate(switches)
+                        if period[0] <= a <= period[1] and i not in matched_changes]
+            if unlogged:
+                notes.append(f"{len(unlogged)} change(s) of active line in the declared period with no log entry: "
+                             + ", ".join(f"{clock(a)} to {to}" for a, to in unlogged[:10]))
+
+    for n in notes:
+        print("note: " + n)
+    if fails:
+        for f in fails:
+            print("FAIL: " + f)
+        result, code = "FAIL", 1
+    elif pending:
+        for p in pending:
+            print("PENDING: " + p)
+        result, code = "PENDING", 2
+    else:
+        result, code = "PASS", 0
+    print(f"RESULT: {result}")
+    sys.exit(code)
+
+
+if __name__ == "__main__":
+    main()

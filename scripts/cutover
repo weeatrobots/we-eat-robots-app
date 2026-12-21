@@ -1,0 +1,354 @@
+#!/usr/bin/env python3
+"""The cutover from the phase 2 collector to the packaged app, one step per command, each
+refusing on anything unexpected. Written for the person doing the cutover; every
+step names what it touches.
+
+  cutover preflight --app APP [--home HOME]
+      Read-only: the bundle's signature and manifest, the home, its scope, what answers on
+      its socket, and the live binaries kept for rollback.
+  cutover backup [--home HOME]
+      SQLite online backup of store.sqlite into HOME/backups/<stamp>/ with scope.json and
+      settings.json, checked with integrity_check. The spool and exports are not touched.
+  cutover scope [--home HOME] --config-dir DIR [--config-dir DIR ...] [--deny DIR ...]
+      Writes scope.json atomically; the previous one is kept in HOME/backups/<stamp>/.
+  cutover stop-old [--home HOME] --pid PID --exe PATH --started "Sat Oct  3 12:49:11 2026"
+      SIGTERM to the old collector only when pid, executable path and start time all match
+      `ps`; waits until it and its socket are gone. Hooks spool meanwhile.
+  cutover install --app APP --dest DIR
+      Copies the bundle into DIR (ditto, no quarantine added), verifies its signature, keeps
+      an existing DIR/<name>.app as <name>.app.previous-<stamp>, then moves the
+      new one into place with one rename. Only the two newest previous copies stay; older
+      ones go to the Trash (backlog 004).
+  cutover launch --dest DIR [--home HOME]
+      Opens DIR/<name>.app (LaunchServices) and waits until its own collector answers.
+  cutover rollback --dest DIR [--home HOME] [--restore-scope STAMP]
+      With the app quit: stops the app's collector (identity from its version reply, inside
+      DIR's bundle) and starts HOME/bin/sprinter-capture again as before. The store stays as
+      it is: the old collector runs on it, so nothing captured since the cutover is lost.
+
+HOME defaults to ~/Library/Application Support/WeEatRobots. <name> is the app's name in the
+build setting (scripts/buildsetting.py), "We Eat Robots" unless it says otherwise.
+"""
+import json
+import os
+import shutil
+import signal
+import socket
+import sqlite3
+import subprocess
+import sys
+import time
+
+DEFAULT_HOME = os.path.expanduser("~/Library/Application Support/WeEatRobots")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import buildsetting  # noqa: E402
+
+APP_NAME = buildsetting.load()["app"]
+
+
+def fail(msg):
+    sys.exit(f"cutover: {msg}")
+
+
+def arg(argv, name, default=None, many=False):
+    vals = [argv[i + 1] for i, a in enumerate(argv) if a == name and i + 1 < len(argv)]
+    if many:
+        return vals
+    return vals[-1] if vals else default
+
+
+def stamp():
+    return time.strftime("%Y%m%d-%H%M%S")
+
+
+def identity(pid):
+    """Start time and executable of a live pid; None when gone (an exited process not yet
+    reaped by its parent counts as gone)."""
+    st = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    if not st or st.startswith("Z"):
+        return None
+    lstart = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    exe = subprocess.run(["ps", "-o", "comm=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    return {"lstart": " ".join(lstart.split()), "exe": exe} if lstart else None
+
+
+def req(sock, obj, timeout=3):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    s.connect(sock)
+    s.sendall((json.dumps(obj) + "\n").encode())
+    s.shutdown(socket.SHUT_WR)
+    data = b""
+    while True:
+        c = s.recv(65536)
+        if not c:
+            break
+        data += c
+    s.close()
+    return json.loads(data) if data.strip() else {}
+
+
+def who(sock):
+    """None (nothing answers), "older" (ping only), or the version reply."""
+    try:
+        if req(sock, {"cmd": "ping"}).get("ok") is not True:
+            return None
+    except OSError:
+        return None
+    try:
+        v = req(sock, {"cmd": "version"})
+        return v if "build" in v else "older"
+    except OSError:
+        return "older"
+
+
+def wait(pred, secs=10.0):
+    end = time.time() + secs
+    while time.time() < end:
+        if pred():
+            return True
+        time.sleep(0.2)
+    return pred()
+
+
+def manifest_of(app):
+    path = os.path.join(app, "Contents", "Resources", "build.json")
+    if not os.path.exists(path):
+        fail(f"{app} has no Contents/Resources/build.json; build it with package-app")
+    return json.load(open(path))
+
+
+def verify_bundle(app):
+    r = subprocess.run(["codesign", "--verify", "--strict", "--deep", app], capture_output=True, text=True)
+    if r.returncode != 0:
+        fail(f"{app} fails codesign --verify: {r.stderr.strip()}")
+    m = manifest_of(app)
+    import hashlib
+    for rel, want in m["binaries"].items():
+        h = hashlib.sha256(open(os.path.join(app, rel), "rb").read()).hexdigest()
+        if h != want:
+            fail(f"{rel} in {app} does not match its manifest")
+    return m
+
+
+def preflight(argv):
+    app, home = arg(argv, "--app"), arg(argv, "--home", DEFAULT_HOME)
+    if not app:
+        fail("preflight needs --app")
+    m = verify_bundle(app)
+    print(f"bundle {app}: signature valid, commit {m['commit'][:12]}{' dirty' if m.get('dirty') else ''}, "
+          f"collector build {m['binaries']['Contents/Resources/bin/wer-capture'][:12]}")
+    q = subprocess.run(["xattr", "-p", "com.apple.quarantine", app], capture_output=True, text=True)
+    print(f"quarantine attribute: {'present: ' + q.stdout.strip() if q.returncode == 0 else 'none'}")
+    if not os.path.isdir(home):
+        fail(f"no home at {home}")
+    print(f"home {home}")
+    try:
+        scope = json.load(open(os.path.join(home, "scope.json")))
+        print(f"  scope: config_dirs {scope.get('config_dirs')}, deny_paths {scope.get('deny_paths')}")
+    except (OSError, ValueError) as e:
+        fail(f"scope.json unreadable: {e}")
+    for name in ("store.sqlite", "settings.json", "exports", "spool", "bin/sprinter-capture", "bin/sprinter"):
+        p = os.path.join(home, name)
+        print(f"  {name}: {'present' if os.path.exists(p) else 'absent'}")
+    w = who(os.path.join(home, "capture.sock"))
+    if w is None:
+        print("  socket: nothing answers")
+    elif w == "older":
+        print("  socket: a collector from before the version command answers (the phase 2 collector); stop it with stop-old")
+    else:
+        print(f"  socket: collector pid {w['pid']} build {w['build'][:12]} from {w['exe']}")
+
+
+def backup(argv):
+    home = arg(argv, "--home", DEFAULT_HOME)
+    out = os.path.join(home, "backups", stamp())
+    os.makedirs(out, mode=0o700)
+    src = sqlite3.connect(f"file:{os.path.join(home, 'store.sqlite')}?mode=ro", uri=True)
+    dst_path = os.path.join(out, "store.sqlite")
+    dst = sqlite3.connect(dst_path)
+    src.backup(dst)
+    ok = dst.execute("PRAGMA integrity_check").fetchone()[0]
+    events = dst.execute("SELECT count(*) FROM event").fetchone()[0]
+    src.close()
+    dst.close()
+    os.chmod(dst_path, 0o600)
+    if ok != "ok":
+        fail(f"the backup at {dst_path} fails integrity_check: {ok}")
+    for name in ("scope.json", "settings.json"):
+        if os.path.exists(os.path.join(home, name)):
+            shutil.copy2(os.path.join(home, name), os.path.join(out, name))
+    print(f"backup {out}: store.sqlite ({events} events, integrity ok), scope.json, settings.json if present")
+    print("  insurance only: a rollback keeps the live store, so nothing captured later is lost")
+
+
+def scope(argv):
+    home = arg(argv, "--home", DEFAULT_HOME)
+    dirs = [os.path.realpath(os.path.expanduser(d)) for d in arg(argv, "--config-dir", many=True)]
+    deny = [os.path.realpath(os.path.expanduser(d)) for d in arg(argv, "--deny", many=True)]
+    if not dirs:
+        fail("scope needs at least one --config-dir")
+    for d in dirs:
+        if not os.path.isdir(d):
+            fail(f"config dir {d} does not exist")
+    path = os.path.join(home, "scope.json")
+    keep = os.path.join(home, "backups", stamp())
+    os.makedirs(keep, exist_ok=True, mode=0o700)
+    if os.path.exists(path):
+        shutil.copy2(path, os.path.join(keep, "scope.json"))
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump({"version": 1, "config_dirs": dirs, "deny_paths": deny}, f, indent=1)
+    os.replace(tmp, path)
+    print(f"scope.json: config_dirs {dirs}, deny_paths {deny}; previous kept in {keep}")
+    print("  a running collector reads its scope at start; restart it for the change to apply")
+
+
+def stop_old(argv):
+    home = arg(argv, "--home", DEFAULT_HOME)
+    pid, exe, started = arg(argv, "--pid"), arg(argv, "--exe"), arg(argv, "--started")
+    if not (pid and exe and started):
+        fail("stop-old needs --pid, --exe and --started")
+    now = identity(int(pid))
+    if now is None:
+        fail(f"pid {pid} is not running")
+    if now["exe"] != exe or now["lstart"] != " ".join(started.split()):
+        fail(f"pid {pid} is {now}, not {exe} started {started}; nothing signalled")
+    os.kill(int(pid), signal.SIGTERM)
+    sock = os.path.join(home, "capture.sock")
+    if not wait(lambda: identity(int(pid)) is None and who(sock) is None):
+        fail(f"pid {pid} did not stop within 10 seconds")
+    print(f"stopped pid {pid} ({exe}); hooks spool until the next collector starts")
+
+
+def install(argv):
+    app, dest = arg(argv, "--app"), arg(argv, "--dest")
+    if not (app and dest):
+        fail("install needs --app and --dest")
+    verify_bundle(app)
+    target = os.path.join(dest, APP_NAME)
+    s = stamp()
+    incoming = os.path.join(dest, f".{APP_NAME}.incoming-{s}")
+    subprocess.run(["ditto", app, incoming], check=True)
+    verify_bundle(incoming)
+    if os.path.exists(target):
+        running = subprocess.run(["pgrep", "-f", os.path.join(target, "Contents", "MacOS", "WeEatRobots")],
+                                 capture_output=True, text=True).stdout.split()
+        if running:
+            shutil.rmtree(incoming)
+            fail(f"{target} is running (pid {', '.join(running)}); quit it first")
+        os.rename(target, os.path.join(dest, f"{APP_NAME}.previous-{s}"))
+    os.rename(incoming, target)
+    print(f"installed {target}" + (f"; the previous one is {APP_NAME}.previous-{s}" if os.path.exists(
+        os.path.join(dest, f"{APP_NAME}.previous-{s}")) else ""))
+    prune_previous(dest)
+
+
+KEEP_PREVIOUS = 2
+
+
+def prune_previous(dest):
+    """Moves all but the KEEP_PREVIOUS newest previous copies to the Trash (backlog 004).
+    The stamps sort by time, so the newest sort last. A copy the Trash refuses is named."""
+    prefix = f"{APP_NAME}.previous-"
+    old = sorted(n for n in os.listdir(dest) if n.startswith(prefix))[:-KEEP_PREVIOUS]
+    for n in old:
+        r = subprocess.run(["/usr/bin/trash", os.path.join(dest, n)], capture_output=True, text=True)
+        if r.returncode != 0:
+            print(f"could not move {n} to the Trash: {r.stderr.strip()}", file=sys.stderr)
+    if old:
+        print(f"moved {len(old)} older previous cop{'y' if len(old) == 1 else 'ies'} to the Trash")
+
+
+CURRENT_PROTOCOL = 2
+
+
+def launch_check(v, manifest, target, home):
+    """Why the collector `v` (a version reply) is not the one the installed bundle
+    carries for this home, or None when it is: its executable inside the bundle, its
+    build the bundle's manifest hash, the current protocol, and the same home."""
+    if not isinstance(v, dict):
+        return "no collector of the new kind answers" if v is None else "a collector from before the version command answers"
+    reasons = []
+    inside = (os.path.realpath(target) + "/", target.rstrip("/") + "/")
+    if not str(v.get("exe", "")).startswith(inside):
+        reasons.append(f"its executable {v.get('exe')} is not inside {target}")
+    want = manifest["binaries"]["Contents/Resources/bin/wer-capture"]
+    if v.get("build") != want:
+        reasons.append(f"its build {str(v.get('build'))[:12]} is not the bundle's {want[:12]} "
+                       "(an older collector kept running; the app offers to replace it)")
+    if v.get("protocol") != CURRENT_PROTOCOL:
+        reasons.append(f"its protocol {v.get('protocol')} is not {CURRENT_PROTOCOL}")
+    if os.path.realpath(str(v.get("home", ""))) != os.path.realpath(home):
+        reasons.append(f"its home {v.get('home')} is not {home}")
+    return "; ".join(reasons) or None
+
+
+def launch(argv):
+    dest, home = arg(argv, "--dest"), arg(argv, "--home", DEFAULT_HOME)
+    if not dest:
+        fail("launch needs --dest")
+    target = os.path.join(dest, APP_NAME)
+    manifest = verify_bundle(target)
+    cmd = ["open", "-a", target]
+    if os.path.realpath(home) != os.path.realpath(DEFAULT_HOME):
+        cmd = ["open", "--env", f"WER_HOME={home}", "-n", "-a", target]
+    subprocess.run(cmd, check=True)
+    sock = os.path.join(home, "capture.sock")
+    wait(lambda: launch_check(who(sock), manifest, target, home) is None, 15)
+    v = who(sock)
+    why = launch_check(v, manifest, target, home)
+    if why:
+        fail(f"the installed app's collector is not running on {sock}: {why}; open the app's window for the reason")
+    print(f"collector pid {v['pid']} build {v['build'][:12]} (the bundle's) protocol {v['protocol']} from {v['exe']}")
+
+
+def rollback(argv):
+    dest, home = arg(argv, "--dest"), arg(argv, "--home", DEFAULT_HOME)
+    if not dest:
+        fail("rollback needs --dest")
+    target = os.path.join(dest, APP_NAME)
+    running = subprocess.run(["pgrep", "-f", os.path.join(target, "Contents", "MacOS", "WeEatRobots")],
+                             capture_output=True, text=True).stdout.split()
+    if running:
+        fail(f"quit We Eat Robots first (pid {', '.join(running)}): its window's \"Quit app, keep capture\"")
+    sock = os.path.join(home, "capture.sock")
+    v = who(sock)
+    if isinstance(v, dict):
+        if not v["exe"].startswith(target + "/") and not v["exe"].startswith(os.path.realpath(target) + "/"):
+            fail(f"the collector on {sock} ({v['exe']}) is not the installed app's; nothing stopped")
+        before = identity(v["pid"])
+        r = req(sock, {"cmd": "shutdown", "expect": {k: v[k] for k in ("build", "pid", "started_at", "home")}})
+        if "error" in r:
+            fail(f"the collector refused to stop: {r['error']}")
+        if not wait(lambda: identity(v["pid"]) is None or identity(v["pid"]) != before):
+            fail(f"collector pid {v['pid']} did not stop")
+    elif v == "older":
+        fail("an old collector already answers; nothing to roll back")
+    restore = arg(argv, "--restore-scope")
+    if restore:
+        src = os.path.join(home, "backups", restore, "scope.json")
+        if not os.path.exists(src):
+            fail(f"no scope.json in backups/{restore}")
+        shutil.copy2(src, os.path.join(home, "scope.json"))
+        print(f"scope.json restored from backups/{restore}")
+    old = os.path.join(home, "bin", "sprinter-capture")  # the phase 2 collector keeps its older name
+    log = open(os.path.join(home, "capture.log"), "a")
+    env = dict(os.environ)
+    if os.path.realpath(home) != os.path.realpath(DEFAULT_HOME):
+        env["WER_HOME"] = env["FOCUS_SPRINTER_HOME"] = home
+    subprocess.Popen(["nohup", old], env=env, stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=True)
+    if not wait(lambda: who(sock) == "older"):
+        fail(f"the old collector ({old}) does not answer; see {home}/capture.log")
+    print(f"rolled back: {old} runs on the store as it is; nothing was restored over it")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
+        print(__doc__)
+        sys.exit(0)
+    cmds = {"preflight": preflight, "backup": backup, "scope": scope, "stop-old": stop_old, "install": install,
+            "launch": launch, "rollback": rollback}
+    if sys.argv[1] not in cmds:
+        fail(f"unknown step {sys.argv[1]}")
+    cmds[sys.argv[1]](sys.argv[2:])

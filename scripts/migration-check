@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+"""Checks the upgrade and its rollback on a copy of the live store, never the store:
+
+1. copies the live store with SQLite's backup API from a read-only connection, and the
+   live binaries (the rollback target), into /tmp/fs46-migration-<pid>/;
+2. runs the new collector (from the packaged app) on the copy: the store migrates
+   (user_version 5, the new tables and columns), and every phase 2 table keeps its rows;
+3. runs the old collector (the copied live binary) on the migrated copy: it starts,
+   answers status, and stores a hook line, so a rollback runs on the store as it then
+   is, with nothing restored and no event lost;
+4. runs the new collector again: the old collector's event is there, and the strip answers.
+
+  migration-check [--app PATH] [--live DIR]
+
+The scope of every run is an empty config folder, so no Claude Code session is read.
+Every process started is stopped by its pid, start time and executable. Nothing in the
+live home is written; the copy and a report.json stay in /tmp for review.
+"""
+import json
+import os
+import shutil
+import signal
+import socket
+import sqlite3
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import buildsetting  # noqa: E402
+
+APP_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PHASE2_TABLES = ["event", "session", "prompt", "copied", "fork", "dropped", "drop_count", "cursor", "session_folder", "registry"]
+
+
+def check(cond, what):
+    print(("ok    " if cond else "FAIL  ") + what)
+    if not cond:
+        raise SystemExit(1)
+
+
+def identity(pid):
+    lstart = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    exe = subprocess.run(["ps", "-o", "comm=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    return (" ".join(lstart.split()), exe) if lstart else None
+
+
+def req(sock, obj):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(5)
+    s.connect(sock)
+    s.sendall((json.dumps(obj) + "\n").encode())
+    s.shutdown(socket.SHUT_WR)
+    data = b""
+    while True:
+        c = s.recv(65536)
+        if not c:
+            break
+        data += c
+    s.close()
+    return json.loads(data) if data.strip() else {}
+
+
+def answers(sock):
+    try:
+        return req(sock, {"cmd": "ping"}).get("ok") is True
+    except OSError:
+        return False
+
+
+def wait(pred, secs=8.0):
+    end = time.time() + secs
+    while time.time() < end:
+        if pred():
+            return True
+        time.sleep(0.1)
+    return pred()
+
+
+def counts(db):
+    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    out = {}
+    for t in PHASE2_TABLES:
+        try:
+            out[t] = con.execute(f"SELECT count(*) FROM {t}").fetchone()[0]
+        except sqlite3.OperationalError:
+            out[t] = None
+    out["user_version"] = con.execute("PRAGMA user_version").fetchone()[0]
+    out["tables"] = sorted(r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'"))
+    out["stop_action_cols"] = [r[1] for r in con.execute("PRAGMA table_info(stop_action)")]
+    con.close()
+    return out
+
+
+def run_collector(exe, env, sock, label):
+    log = open(os.path.join(env["WER_HOME"], f"{label}.log"), "a")
+    p = subprocess.Popen([exe], env=env, stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=True)
+    time.sleep(0.2)
+    ident = identity(p.pid)
+    check(ident is not None and wait(lambda: answers(sock)), f"{label}: the collector starts and answers")
+    return p, ident
+
+
+def stop(p, ident, sock, label):
+    if identity(p.pid) == ident:
+        os.kill(p.pid, signal.SIGTERM)
+    try:
+        p.wait(timeout=5)                         # reap it, so a zombie is not taken for alive
+    except subprocess.TimeoutExpired:
+        pass
+    check(p.poll() is not None and not answers(sock), f"{label}: stopped by its identity")
+
+
+def main(argv):
+    app = os.path.realpath(argv[argv.index("--app") + 1]) if "--app" in argv else buildsetting.default_app()
+    live = os.path.realpath(argv[argv.index("--live") + 1]) if "--live" in argv else \
+        os.path.expanduser("~/Library/Application Support/WeEatRobots")
+    new_capture = os.path.join(app, "Contents", "Resources", "bin", "wer-capture")
+    home = f"/tmp/fs46-migration-{os.getpid()}"
+    os.makedirs(os.path.join(home, "empty-config", "sessions"))
+    os.makedirs(os.path.join(home, "repo"))
+    old_bin = os.path.join(home, "old-bin")
+    os.makedirs(old_bin)
+    for name in ("sprinter-capture", "sprinter"):  # the phase 2 binaries keep their older names
+        shutil.copy2(os.path.join(live, "bin", name), os.path.join(old_bin, name))
+    db = os.path.join(home, "store.sqlite")
+    src = sqlite3.connect(f"file:{os.path.join(live, 'store.sqlite')}?mode=ro", uri=True)
+    dst = sqlite3.connect(db)
+    src.backup(dst)
+    src.close()
+    dst.close()
+    with open(os.path.join(home, "scope.json"), "w") as f:
+        json.dump({"version": 1, "config_dirs": [os.path.join(home, "empty-config")], "deny_paths": []}, f)
+    env = dict(os.environ, WER_HOME=home, FOCUS_SPRINTER_HOME=home)  # the old collector reads the older variable
+    sock = os.path.join(home, "capture.sock")
+    report = {"home": home, "live_binaries_copied_from": os.path.join(live, "bin")}
+
+    before = counts(db)
+    report["copy"] = before
+    print(f"copy: user_version {before['user_version']}, {before['event']} events, {before['prompt']} prompts")
+
+    p, ident = run_collector(new_capture, env, sock, "new collector")
+    v = req(sock, {"cmd": "version"})
+    check(v.get("exe") == new_capture, "new collector: it is the app's own")
+    stop(p, ident, sock, "new collector")
+    migrated = counts(db)
+    report["migrated"] = migrated
+    check(migrated["user_version"] == 5, "migrated: user_version 5")
+    check({"stop_action", "rest_break", "goal", "lock_answer", "app_checkin", "line_summary", "interval", "presence_answer",
+           "nudge_answer", "flow_open"} <= set(migrated["tables"]),
+          "migrated: the new tables exist")
+    check("note" in migrated["stop_action_cols"], "migrated: stop_action has its note column")
+    check(all(migrated[t] == before[t] for t in PHASE2_TABLES if before[t] is not None), "migrated: every phase 2 table keeps its rows")
+
+    p, ident = run_collector(os.path.join(old_bin, "sprinter-capture"), env, sock, "old collector (rollback)")
+    st = subprocess.run([os.path.join(old_bin, "sprinter"), "status", "--json"], env=env, capture_output=True, text=True)
+    check(st.returncode == 0 and "collector" in json.loads(st.stdout), "old collector: status answers on the migrated store")
+    hook = {"id": f"migration-check-{os.getpid()}", "ts": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime()),
+            "event": "Stop", "session_id": "migration-check", "config_dir": os.path.join(home, "empty-config"),
+            "cwd": os.path.join(home, "repo"), "claude_pid": 1}
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.connect(sock)
+    s.sendall((json.dumps(hook) + "\n").encode())
+    s.close()
+    time.sleep(0.5)
+    stop(p, ident, sock, "old collector (rollback)")
+    rolled = counts(db)
+    report["after_rollback_run"] = rolled
+    check(rolled["event"] == migrated["event"] + 1, "old collector: stored a hook line on the migrated store")
+    check(rolled["user_version"] == 5 and set(migrated["tables"]) <= set(rolled["tables"]), "old collector: left the new tables alone")
+
+    p, ident = run_collector(new_capture, env, sock, "new collector again")
+    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    seen = con.execute("SELECT count(*) FROM event WHERE id = ?", (hook["id"],)).fetchone()[0]
+    con.close()
+    check(seen == 1, "new collector again: the event the old one stored is there")
+    strip = req(sock, {"cmd": "strip"})
+    check("error" not in strip and "settings" in strip, "new collector again: the strip answers")
+    stop(p, ident, sock, "new collector again")
+    with open(os.path.join(home, "report.json"), "w") as f:
+        json.dump(report, f, indent=2)
+    print(f"migration-check: all checks passed (copy, logs and report.json in {home})")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

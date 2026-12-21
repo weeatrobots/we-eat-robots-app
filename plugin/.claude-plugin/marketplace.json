@@ -1,0 +1,14 @@
+{
+  "name": "we-eat-robots-local",
+  "description": "Local marketplace for the We Eat Robots capture plugin",
+  "owner": {
+    "name": "Tim Metz"
+  },
+  "plugins": [
+    {
+      "name": "we-eat-robots",
+      "source": "./we-eat-robots",
+      "description": "Sends Claude Code session lifecycle metadata to the local We Eat Robots collector, without prompt text or tool content"
+    }
+  ]
+}

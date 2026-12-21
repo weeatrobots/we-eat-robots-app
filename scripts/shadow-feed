@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+"""Forward hook events from the live store to an isolated collector, read-only.
+
+  scripts/shadow-feed --live <live store.sqlite> --after <rowid> --to <isolated home>
+
+Opens the live store read-only and, once a second, sends every event row stored
+after `--after` to the isolated collector's socket as a hook line, with the hook's
+own metadata fields only (ids, times, event kind, process, source and reason,
+working directory, config folder, and a Desktop session title the hook supplied).
+The live collector, its store and its binaries are only read. The isolated
+collector applies its scope again at intake.
+
+Each batch goes as one `intake` request, which the collector answers per event id
+(stored, duplicate, dropped by scope, invalid, failed). The cursor advances only when
+every event in the batch was stored, already held, or dropped by scope; anything
+else, or a send that fails, is logged and the batch is sent again from the same row,
+so nothing is skipped. With --once, such a failure exits 1. The feed writes nothing
+but the isolated socket and its own state file (`shadow-feed.json` there).
+"""
+import argparse
+import json
+import os
+import socket
+import sqlite3
+import sys
+import time
+
+FIELDS = {  # event column -> hook line field
+    "id": "id", "ts": "ts", "kind": "event", "session_id": "session_id", "pid": "claude_pid",
+    "source": "source", "reason": "reason", "notification_type": "notification_type", "agent_id": "agent_id",
+    "entrypoint": "entrypoint", "permission_mode": "permission_mode", "cwd": "cwd",
+    "process_start": "claude_start", "prompt_id": "prompt_id",
+}
+
+
+def log(msg):
+    print(f"[{time.strftime('%Y-%m-%dT%H:%M:%S')}] {msg}", flush=True)
+
+
+def send(sock_path, lines):
+    """The collector's per-id outcomes for one batch."""
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(30)
+    s.connect(sock_path)
+    s.sendall(json.dumps({"cmd": "intake", "events": lines}).encode() + b"\n")
+    s.shutdown(socket.SHUT_WR)
+    data = b""
+    while True:
+        c = s.recv(65536)
+        if not c:
+            break
+        data += c
+    s.close()
+    reply = json.loads(data) if data else {}
+    if "outcomes" not in reply:
+        raise OSError(f"no intake acknowledgement ({reply.get('error', 'empty reply')})")
+    return reply["outcomes"]
+
+
+def accepted(outcome):
+    return outcome in ("stored", "duplicate") or (outcome or "").startswith("dropped:")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--live", required=True)
+    ap.add_argument("--after", type=int, required=True)
+    ap.add_argument("--to", required=True)
+    ap.add_argument("--once", action="store_true", help="forward what is there now and exit")
+    a = ap.parse_args()
+    state_path = os.path.join(a.to, "shadow-feed.json")
+    last = a.after
+    if os.path.exists(state_path):
+        with open(state_path) as f:
+            last = max(last, json.load(f)["last_rowid"])
+    live = sqlite3.connect(f"file:{a.live}?mode=ro", uri=True)
+    live.row_factory = sqlite3.Row
+    sock_path = os.path.join(a.to, "capture.sock")
+    log(f"forwarding events after row {last} from {a.live} to {sock_path}")
+    while True:
+        rows = live.execute("""
+            SELECT e.rowid AS rowid, e.*, s.config_dir AS config_dir,
+                   CASE WHEN s.title_source = 'hook' THEN s.title END AS session_title
+            FROM event e LEFT JOIN session s ON s.id = e.session_id
+            WHERE e.rowid > ? ORDER BY e.rowid LIMIT 500
+            """, (last,)).fetchall()
+        if rows:
+            lines = []
+            for r in rows:
+                line = {out: r[col] for col, out in FIELDS.items() if r[col] is not None}
+                if r["config_dir"]:
+                    line["config_dir"] = r["config_dir"]
+                if r["session_title"] and not r["agent_id"]:
+                    line["session_title"] = r["session_title"]
+                lines.append(line)
+            try:
+                outcomes = send(sock_path, lines)
+                refused = [(l["id"], outcomes.get(l["id"])) for l in lines if not accepted(outcomes.get(l["id"]))]
+                if refused:
+                    raise OSError(f"{len(refused)} event(s) not persisted, first {refused[0][0]}: {refused[0][1]}")
+            except (OSError, ValueError) as e:
+                log(f"batch not acknowledged, retrying from row {last}: {e}")
+                if a.once:
+                    sys.exit(1)
+            else:
+                last = rows[-1]["rowid"]
+                with open(state_path + ".tmp", "w") as f:
+                    json.dump({"last_rowid": last}, f)
+                os.replace(state_path + ".tmp", state_path)
+                dropped = sum(1 for o in outcomes.values() if o.startswith("dropped:"))
+                log(f"forwarded {len(lines)} event(s), {dropped} dropped by scope, through row {last}")
+        elif a.once:
+            return
+        if a.once and len(rows) < 500:
+            return
+        time.sleep(1)
+
+
+if __name__ == "__main__":
+    main()

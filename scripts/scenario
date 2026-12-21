@@ -1,0 +1,329 @@
+#!/usr/bin/env python3
+"""Controlled scenario for the capture core: every kind of chain, a subagent, a
+background task notice, a `claude -p` started inside a session, and a headless run,
+with known counts, captured by an isolated collector.
+
+  scripts/scenario
+
+Runs real Claude Code sessions (model haiku, the user's own login; each headless run
+capped with --max-budget-usd 0.5) in .build/scenario/scratch through a pseudo-terminal.
+Sessions load only the repository plugin (--plugin-dir, --setting-sources
+project,local) and send their hooks to a collector whose home is a temporary folder
+(WER_HOME). Stop the live collector first, so the scenario's sessions do not
+enter the live store through the registry.
+
+Expected: one trail holding sessions A (startup), B (/clear of A) and F (fork of A),
+with compact, clear, in-process resume, two resumes in new processes (--resume and
+--continue) and the fork; human prompts A 4, B 4, F 1; two task notices in B (the
+subagent's result and the background command's completion, which Claude Code both
+delivers as task notices), matched and not counted as human; the subagent's tool events
+in B outside every trail; the nested `claude -p` and the headless run stored, with no
+human prompt and in no trail.
+Every expected item is counted exactly, over the scenario's own sessions only (the
+isolated collector also sees unrelated live sessions through the registry), so a
+missing or extra one fails the run. On failure it stops only the claude processes it
+started and keeps a small metadata report (steps, checks, counts; no prompt or reply
+text) in .build/scenario/out/ before the temporary folder is removed. Prompts and replies
+are read from the terminal only to drive it and are not kept.
+"""
+import fcntl
+import json
+import os
+import pty
+import re
+import signal
+import struct
+import termios
+import select
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+APP = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+WORK = os.path.join(APP, ".build", "scenario")
+SCRATCH = os.path.join(WORK, "scratch")
+PLUGIN = os.path.join(APP, "plugin", "we-eat-robots")
+SESSIONS = os.path.expanduser("~/.claude/sessions")
+COMMON = ["--model", "haiku", "--plugin-dir", PLUGIN, "--setting-sources", "project,local", "--strict-mcp-config"]
+TOOLS = ["--allowedTools", "Bash(sleep:*)", "Bash(claude:*)", "Task"]
+LOG = []
+OWNED = []      # claude processes this run started
+CHECKS = []
+
+
+def note(msg):
+    line = "%s %s" % (time.strftime("%H:%M:%S"), msg)
+    LOG.append(line)
+    print(line, flush=True)
+
+
+def fail(msg):
+    note("FAIL " + msg)
+    sys.exit(1)
+
+
+class Tui:
+    """One interactive claude process on a pseudo-terminal."""
+
+    def __init__(self, args, env):
+        self.pid, self.fd = pty.fork()
+        if self.pid == 0:
+            os.chdir(SCRATCH)
+            os.execvpe("claude", ["claude"] + args, env)
+        OWNED.append(self)
+        fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 160, 0, 0))
+        os.kill(self.pid, signal.SIGWINCH)
+        self.alive = True
+        self.starting = True
+        self.screen = b""            # startup screen only, bounded, in memory
+        threading.Thread(target=self.drain, daemon=True).start()
+        self.wait(lambda r: r is not None and r.get("status") == "idle", 90, "start")
+        self.starting = False
+
+    def drain(self):
+        while self.alive:
+            r, _, _ = select.select([self.fd], [], [], 0.5)
+            if r:
+                try:
+                    data = os.read(self.fd, 65536)
+                except OSError:
+                    break
+                if not data:
+                    break
+                self.screen = (self.screen + data)[-8000:]
+
+    def show_screen(self):
+        """On a failure: the startup screen goes into the report; later screens, which can
+        hold replies, only to the console."""
+        for line in self.startup_text():
+            if self.starting:
+                note("screen: " + line)
+            else:
+                print("screen: " + line, flush=True)
+
+    def startup_text(self):
+        txt = re.sub(rb"\x1b\[[0-9;?<>]*[ -/]*[@-~]|\x1b\][^\x07]*\x07|\x1b[()][A-Z0-9]|\x1b[=>78]", b"", self.screen)
+        lines = [l.strip() for l in re.split(r"[\r\n]+", txt.decode("utf-8", "replace")) if l.strip()]
+        return [l[:160] for l in lines[-12:]]
+
+    def registry(self):
+        try:
+            with open(os.path.join(SESSIONS, "%d.json" % self.pid)) as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return None
+
+    @property
+    def session(self):
+        r = self.registry()
+        return r and r.get("sessionId")
+
+    def wait(self, cond, timeout, what):
+        end = time.time() + timeout
+        while time.time() < end:
+            if cond(self.registry()):
+                return
+            time.sleep(0.3)
+        self.show_screen()
+        fail("timed out waiting for %s (registry %s)" % (what, (self.registry() or {}).get("status")))
+
+    def type(self, text, settle=0.6):
+        os.write(self.fd, text.encode())
+        time.sleep(settle)
+        os.write(self.fd, b"\r")
+
+    def turn(self, text, timeout=180, what="turn"):
+        """Send a prompt or command and wait until the session is busy, then idle again."""
+        before = (self.registry() or {}).get("statusUpdatedAt")
+        self.type(text)
+        self.wait(lambda r: r is not None and r.get("statusUpdatedAt") != before, 30, what + " to start")
+        time.sleep(1.0)
+        self.wait(lambda r: r is not None and r.get("status") == "idle", timeout, what)
+        time.sleep(1.0)
+        note("done: " + what)
+
+    def command(self, text, until, what, timeout=60):
+        """A slash command that causes no model turn: wait for its effect on the registry."""
+        self.type(text)
+        self.wait(until, timeout, what)
+        self.wait(lambda r: r is not None and r.get("status") == "idle", timeout, what + " to settle")
+        time.sleep(1.0)
+        note("done: " + what)
+
+    def exit(self):
+        self.wait(lambda r: r is not None and r.get("status") == "idle", 60, "idle before /exit")
+        self.type("/exit")
+        end = time.time() + 30
+        while time.time() < end:
+            pid, _ = os.waitpid(self.pid, os.WNOHANG)
+            if pid:
+                self.alive = False
+                note("done: exit of claude %d" % self.pid)
+                return
+            time.sleep(0.3)
+        self.show_screen()
+        fail("claude %d did not exit" % self.pid)
+
+
+def main():
+    if subprocess.run(["pgrep", "-f", "WeEatRobots/bin/wer-capture"], capture_output=True).returncode == 0:
+        fail("stop the live collector first (its registry scan would take the scenario's sessions)")
+    subprocess.run(["swift", "build", "-c", "release", "--package-path", APP], check=True, stdout=subprocess.DEVNULL)
+    bindir = subprocess.run(["swift", "build", "-c", "release", "--package-path", APP, "--show-bin-path"],
+                            check=True, capture_output=True, text=True).stdout.strip()
+    tmp = tempfile.mkdtemp(prefix="fs-scenario-")
+    home = os.path.join(tmp, "fs")
+    os.makedirs(home)
+    with open(os.path.join(home, "scope.json"), "w") as f:
+        json.dump({"version": 1, "config_dirs": [os.path.expanduser("~/.claude")],
+                   "deny_paths": [os.path.expanduser("~/Projects/Example")]}, f)
+    # A clean environment, as in spike 02: a claude started from inside a Claude Code
+    # session inherits CLAUDE_CODE_* markers, saves no transcript and writes no registry file.
+    env = {k: os.environ[k] for k in ("HOME", "USER", "PATH", "TMPDIR", "LANG") if k in os.environ}
+    env.update(WER_HOME=home, TERM="xterm-256color")
+    log = open(os.path.join(tmp, "capture.log"), "w")
+    cap = subprocess.Popen([os.path.join(bindir, "wer-capture")], env=env, stdout=log, stderr=log)
+    time.sleep(1.5)
+    code = 1
+    try:
+        code = run(env, bindir, home)
+    except SystemExit as e:
+        code = e.code if isinstance(e.code, int) else 1
+    finally:
+        for t in OWNED:
+            if t.alive:
+                try:
+                    os.kill(t.pid, 15)
+                    os.waitpid(t.pid, 0)
+                except OSError:
+                    pass
+                t.alive = False
+        cap.terminate()
+        cap.wait(timeout=10)
+        if code != 0:
+            os.makedirs(os.path.join(WORK, "out"), exist_ok=True)
+            report = os.path.join(WORK, "out", "scenario-failure-%s.json" % time.strftime("%Y%m%d-%H%M%S"))
+            with open(report, "w") as f:
+                json.dump({"steps": LOG, "checks": CHECKS}, f, indent=1)
+            print("failure report: %s" % report)
+        shutil.rmtree(tmp, ignore_errors=True)
+    sys.exit(code)
+
+
+def run(env, bindir, home):
+    began = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
+    note("S1: interactive session")
+    s1 = Tui(COMMON + TOOLS, env)
+    a = s1.session
+    s1.turn("Reply with the single word one.", what="prompt one")
+    s1.turn("/compact", timeout=240, what="compact")
+    s1.command("/clear", lambda r: r is not None and r.get("sessionId") not in (None, a), "new session after /clear")
+    b = s1.session
+    s1.turn("Reply with the single word two.", what="prompt two")
+    s1.turn("Use the Task tool to start a general-purpose subagent whose job is to run the shell command `sleep 1` "
+            "with the Bash tool and then reply with the word three. Then reply with its answer.",
+            timeout=240, what="subagent prompt")
+    s1.turn("Use the Bash tool to run the command `sleep 3` with run_in_background set to true, then reply started.",
+            what="background prompt")
+    note("waiting for the background task's notice")
+    db_path = os.path.join(home, "store.sqlite")
+    end = time.time() + 120
+    while time.time() < end:
+        try:
+            db = sqlite3.connect("file:%s?mode=ro" % db_path, uri=True)
+            n = db.execute("SELECT count(*) FROM prompt WHERE session_id = ? AND kind = 'task'", (b,)).fetchone()[0]
+            db.close()
+        except sqlite3.Error:
+            n = 0
+        if n:
+            break
+        time.sleep(2)
+    s1.wait(lambda r: r and r.get("status") == "idle", 120, "idle after the notice")
+    time.sleep(2)
+    s1.turn("Use the Bash tool to run exactly this command and report its output: "
+            "claude -p 'Reply with the single word nested.' --model haiku --max-budget-usd 0.5 "
+            "--plugin-dir '%s' --setting-sources project,local --strict-mcp-config" % PLUGIN,
+            timeout=240, what="nested claude -p prompt")
+    s1.command("/resume " + a, lambda r: r is not None and r.get("sessionId") == a, "in-process resume of A")
+    s1.turn("Reply with the single word four.", what="prompt four")
+    s1.exit()
+
+    note("S2: --resume A in a new process")
+    s2 = Tui(COMMON + ["--resume", a], env)
+    s2.turn("Reply with the single word five.", what="prompt five")
+    s2.exit()
+
+    note("S3: --continue")
+    s3 = Tui(COMMON + ["--continue"], env)
+    if s3.session != a:
+        fail("--continue picked another session")
+    s3.turn("Reply with the single word six.", what="prompt six")
+    s3.exit()
+
+    note("S4: --resume A --fork-session")
+    s4 = Tui(COMMON + ["--resume", a, "--fork-session"], env)
+    s4.turn("Reply with the single word seven.", what="prompt seven")
+    f = s4.session
+    s4.exit()
+
+    note("headless run")
+    subprocess.run(["claude", "-p", "Reply with the single word headless."] + COMMON + ["--max-budget-usd", "0.5"],
+                   cwd=SCRATCH, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=180)
+    time.sleep(6)
+
+    trails = json.loads(subprocess.run([os.path.join(bindir, "wer"), "trails"], env=env,
+                                       capture_output=True, text=True, check=True).stdout)["trails"]
+    db = sqlite3.connect("file:%s?mode=ro" % os.path.join(home, "store.sqlite"), uri=True)
+    q = lambda sql, *args: db.execute(sql, args).fetchall()
+    ok = True
+
+    def check(cond, what):
+        nonlocal ok
+        note(("ok    " if cond else "FAIL  ") + what)
+        CHECKS.append({"ok": bool(cond), "check": what})
+        ok = ok and cond
+
+    mine = [t for t in trails if a in t["sessions"]]
+    check(len(mine) == 1, "one trail holds session A")
+    t = mine[0] if mine else {"sessions": [], "links": []}
+    check(set(t["sessions"]) == {a, b, f}, "the trail is exactly A, B and F (got %d sessions)" % len(t["sessions"]))
+    types = sorted(l["type"] for l in t["links"])
+    want = sorted(["startup", "compact", "clear", "resume_in_process", "resume", "resume", "fork"])
+    check(types == want, "links exactly %s (got %s)" % (want, types))
+    check(len(t["pids"]) == 4, "four processes in the trail: S1, S2, S3, S4 (got %d)" % len(t["pids"]))
+    fork = [l for l in t["links"] if l["type"] == "fork"]
+    check(bool(fork) and fork[0].get("from") == a and fork[0].get("to") == f, "the fork links F to A")
+    human = dict(q("SELECT session_id, count(*) FROM prompt WHERE kind = 'human' GROUP BY session_id"))
+    for sid, name, n in ((a, "A", 4), (b, "B", 4), (f, "F", 1)):
+        check(human.get(sid, 0) == n, "human prompts in %s: %d (want %d)" % (name, human.get(sid, 0), n))
+    prov = dict(q("SELECT provenance, count(*) FROM prompt WHERE kind = 'human' AND session_id IN (?, ?, ?) "
+                  "GROUP BY provenance", a, b, f))
+    check(prov == {"hook": 9}, "every human prompt of A, B and F matched to its hook: %s" % prov)
+    tasks = q("SELECT count(*), sum(claimed_event IS NOT NULL) FROM prompt WHERE kind = 'task' AND session_id = ?", b)[0]
+    check(tasks[0] == 2 and tasks[1] == 2, "task notices in B: %d, matched to their hook: %d (want 2 and 2)"
+          % (tasks[0], tasks[1] or 0))
+    stray = q("SELECT count(*) FROM prompt WHERE kind = 'task' AND session_id IN (?, ?)", a, f)[0][0]
+    check(stray == 0, "no task notice in A or F: %d" % stray)
+    agents = q("SELECT count(*) FROM event WHERE agent_id IS NOT NULL AND session_id = ?", b)[0][0]
+    check(agents > 0, "subagent events in B: %d, outside every trail" % agents)
+    others = [r[0] for r in q("""SELECT id FROM session WHERE id NOT IN (?, ?, ?) AND cwd = ? AND first_seen >= ?
+                                 AND provenance <> 'registry'""", a, b, f, SCRATCH, began)]
+    in_trails = {s for tr in trails for s in tr["sessions"]}
+    headless = q("SELECT count(*) FROM session WHERE headless = 1 AND id IN (%s)" % ",".join("?" * len(others)),
+                 *others)[0][0] if others else 0
+    check(len(others) == 2, "the nested and the headless run are stored: %d session(s) (want 2)" % len(others))
+    # The nested run inherits the child-session marker and saves no transcript, so only the
+    # top-level headless run can be marked headless from its transcript.
+    check(headless >= 1, "the headless run is marked headless: %d of %d" % (headless, len(others)))
+    check(not (set(others) & in_trails), "neither is in a trail")
+    check(all(human.get(s, 0) == 0 for s in others), "neither has a human prompt")
+    print("scenario: %s" % ("PASS" if ok else "FAIL"))
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    main()

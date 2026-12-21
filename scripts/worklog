@@ -1,0 +1,68 @@
+#!/usr/bin/env python3
+"""Append a stamped line to the work log for the phase 3 day check.
+
+  scripts/worklog start            the period in which every line switch is logged begins
+  scripts/worklog L3               a switch to line L3 now (an id as `wer status` prints it)
+  scripts/worklog Daily ritual     a switch to the line with that exact name
+  scripts/worklog none             a switch to no line
+  scripts/worklog end              the period ends
+  scripts/worklog --show           print the open Day's log
+
+The log is `worklog/<day id>.txt` beside the store, one `HH:MM:SS <entry>` line in the
+Day's local time. The open Day comes from the collector; the command fails when it is
+not running or no Day is open. Lines can also be added by hand in the same format,
+with the time of the switch (typing this command in a terminal is itself a switch to
+that terminal). The command records only what it is given; it never infers an entry.
+"""
+import datetime
+import json
+import os
+import socket
+import sys
+
+BASE = os.environ.get("WER_HOME") or os.path.join(
+    os.path.expanduser("~"), "Library", "Application Support", "WeEatRobots")
+
+
+def ask(req):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(10)
+    try:
+        s.connect(os.path.join(BASE, "capture.sock"))
+    except OSError as e:
+        sys.exit(f"worklog: the collector is not running ({e})")
+    s.sendall((json.dumps(req) + "\n").encode())
+    s.shutdown(socket.SHUT_WR)
+    data = b""
+    while True:
+        chunk = s.recv(65536)
+        if not chunk:
+            break
+        data += chunk
+    return json.loads(data)
+
+
+def main():
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        sys.exit(0 if args else 2)
+    day = ask({"cmd": "day"})
+    if "error" in day:
+        sys.exit(f"worklog: {day['error']}")
+    meta = day["day"]
+    path = os.path.join(BASE, "worklog", f"{meta['id']}.txt")
+    if args == ["--show"]:
+        print(open(path).read() if os.path.exists(path) else f"(no log yet at {path})", end="")
+        return
+    from zoneinfo import ZoneInfo
+    now = datetime.datetime.now(ZoneInfo(meta["tz"]))
+    entry = " ".join(args).strip()
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    with open(path, "a") as f:
+        f.write(f"{now:%H:%M:%S} {entry}\n")
+    print(f"{now:%H:%M:%S} {entry}  ->  {path}")
+
+
+if __name__ == "__main__":
+    main()

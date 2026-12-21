@@ -1,0 +1,339 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="A guide to every screen of the We Eat Robots Mac app, as it works on main on 26 November 2026.">
+<title>We Eat Robots User Guide</title>
+<style>
+  @font-face { font-family: "IBM Plex Sans"; font-weight: 400; src: url("../../Resources/Fonts/ibm-plex-sans/IBMPlexSans-Regular.otf"); }
+  @font-face { font-family: "IBM Plex Sans"; font-weight: 500; src: url("../../Resources/Fonts/ibm-plex-sans/IBMPlexSans-Medium.otf"); }
+  @font-face { font-family: "IBM Plex Sans"; font-weight: 600; src: url("../../Resources/Fonts/ibm-plex-sans/IBMPlexSans-SemiBold.otf"); }
+  @font-face { font-family: "IBM Plex Sans"; font-weight: 700; src: url("../../Resources/Fonts/ibm-plex-sans/IBMPlexSans-Bold.otf"); }
+  @font-face { font-family: "IBM Plex Mono"; font-weight: 400; src: url("../../Resources/Fonts/ibm-plex-mono/IBMPlexMono-Regular.otf"); }
+  @font-face { font-family: "IBM Plex Mono"; font-weight: 600; src: url("../../Resources/Fonts/ibm-plex-mono/IBMPlexMono-SemiBold.otf"); }
+
+  :root {
+    --yellow: #E8F21F; --black: #000; --white: #fff;
+    --ground: #fff; --ink: #000; --muted: #5F5F63; --rule: #DCDCDF; --panel: #F4F4F5;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; scroll-padding-top: 24px; }
+  body { margin: 0; background: var(--ground); color: var(--ink); font: 400 16px/1.6 "IBM Plex Sans", system-ui, sans-serif; }
+  a { color: inherit; text-decoration-thickness: 1px; text-underline-offset: 3px; }
+  b, strong { font-weight: 600; }
+  code, kbd, .mono { font-family: "IBM Plex Mono", monospace; font-size: 0.88em; }
+  kbd { border: 1px solid var(--rule); border-bottom-width: 2px; border-radius: 4px; padding: 0 5px; background: var(--white); white-space: nowrap; }
+
+  .layout { display: grid; grid-template-columns: 210px minmax(0, 1fr); gap: 64px; max-width: 1140px; margin: 0 auto; padding: 48px 32px 96px; }
+  nav { position: sticky; top: 32px; align-self: start; font-size: 14px; }
+  nav img { width: 150px; display: block; margin-bottom: 28px; }
+  nav a { display: block; padding: 4px 0; color: var(--muted); text-decoration: none; }
+  nav a:hover { color: var(--ink); }
+  nav .group { font: 400 11px "IBM Plex Mono", monospace; letter-spacing: 0.08em; text-transform: uppercase; color: var(--ink); margin: 20px 0 4px; }
+  nav .edition { margin-top: 28px; padding-top: 16px; border-top: 1px solid var(--rule); font: 400 12px/1.5 "IBM Plex Mono", monospace; color: var(--muted); }
+
+  main { max-width: 780px; min-width: 0; }
+  section { padding-top: 40px; margin-top: 40px; border-top: 2px solid var(--black); }
+  section:first-child { border-top: 0; margin-top: 0; padding-top: 0; }
+  h1 { font-size: 46px; line-height: 1.08; font-weight: 700; margin: 0 0 18px; letter-spacing: -0.01em; }
+  h2 { font-size: 30px; line-height: 1.15; font-weight: 700; margin: 0 0 14px; }
+  h3 { font-size: 19px; line-height: 1.25; font-weight: 600; margin: 28px 0 8px; }
+  p { margin: 0 0 14px; }
+  ul, ol { margin: 0 0 16px; padding-left: 22px; }
+  li { margin-bottom: 6px; }
+  .eyebrow { font: 400 12px "IBM Plex Mono", monospace; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); margin-bottom: 10px; }
+  .eyebrow span { background: var(--yellow); color: var(--black); padding: 1px 6px; margin-right: 8px; font-weight: 600; }
+  .lede { font-size: 20px; line-height: 1.5; max-width: 640px; }
+  .small { font-size: 14px; color: var(--muted); }
+
+  figure { margin: 18px 0 22px; }
+  figure img { display: block; max-width: 100%; height: auto; }
+  figure.island img { width: 100%; }
+  figure.narrow img { width: 70%; }
+  figure.cover img { width: 100%; border: 1px solid var(--black); }
+  figcaption { font-size: 13px; color: var(--muted); margin-top: 6px; }
+  .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  .pair figure { margin: 0 0 18px; }
+
+  table { width: 100%; border-collapse: collapse; margin: 8px 0 20px; font-size: 15px; }
+  th { text-align: left; font: 400 11px "IBM Plex Mono", monospace; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); padding: 6px 12px 6px 0; border-bottom: 1px solid var(--black); }
+  td { vertical-align: top; padding: 8px 12px 8px 0; border-bottom: 1px solid var(--rule); }
+  td:first-child { font-weight: 600; width: 30%; }
+
+  .note { background: var(--panel); border-left: 4px solid var(--yellow); padding: 14px 18px; margin: 20px 0; }
+  .note p:last-child { margin-bottom: 0; }
+  .note .label { font: 600 12px "IBM Plex Mono", monospace; letter-spacing: 0.08em; text-transform: uppercase; margin-bottom: 4px; }
+  .steps { list-style: none; padding: 0; counter-reset: step; }
+  .steps > li { counter-increment: step; position: relative; padding-left: 44px; margin: 18px 0; }
+  .steps > li::before { content: counter(step); position: absolute; left: 0; top: 0; width: 28px; height: 28px; background: var(--yellow); color: var(--black); font: 600 14px/28px "IBM Plex Mono", monospace; text-align: center; }
+  .terms { list-style: none; padding: 0; border-top: 1px solid var(--black); }
+  .terms li { display: grid; grid-template-columns: 150px 1fr; gap: 12px; padding: 8px 0; margin: 0; border-bottom: 1px solid var(--rule); }
+
+  @media screen and (max-width: 860px) {
+    .layout { grid-template-columns: 1fr; gap: 24px; padding: 24px 16px 64px; }
+    nav { position: static; }
+    nav .links { display: flex; flex-wrap: wrap; gap: 4px 16px; }
+    nav .group, nav .edition { display: none; }
+    h1 { font-size: 36px; }
+    .pair { grid-template-columns: 1fr; }
+    .terms li { grid-template-columns: 1fr; gap: 2px; }
+    figure.narrow img { width: 100%; }
+  }
+  @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
+  @page { size: A4; margin: 16mm 15mm 18mm; }
+  @media print {
+    body { font-size: 10pt; }
+    .layout { display: block; padding: 0; max-width: none; }
+    nav { display: none; }
+    main { max-width: none; }
+    section { break-before: page; margin: 0; padding-top: 0; border-top: 0; }
+    h1 { font-size: 30pt; } h2 { font-size: 20pt; } h3 { font-size: 12.5pt; }
+    h2, h3 { break-after: avoid; }
+    figure, .note, tr, .terms li { break-inside: avoid; }
+    a { text-decoration: none; }
+    p, li { orphans: 3; widows: 3; }
+  }
+</style>
+</head>
+<body>
+<div class="layout">
+<nav aria-label="Guide contents">
+  <img src="../../Resources/Logo/lockup-highlight.svg" alt="We Eat Robots">
+  <div class="links">
+    <a href="#welcome">Welcome</a>
+    <a href="#quick-start">Quick start</a>
+    <div class="group">Screens</div>
+    <a href="#island">The island</a>
+    <a href="#home">Home</a>
+    <a href="#running">The running interval</a>
+    <a href="#breaks">Rest due and breaks</a>
+    <a href="#meetings">Meetings</a>
+    <a href="#presence">Still here?</a>
+    <a href="#finish">The finish</a>
+    <a href="#settings">Settings</a>
+    <div class="group">Reference</div>
+    <a href="#shortcuts">Shortcuts</a>
+    <a href="#counting">How time is counted</a>
+    <a href="#unstuck">Getting unstuck</a>
+  </div>
+  <div class="edition">Mac app on main<br>17 December 2026</div>
+</nav>
+
+<main>
+<section id="welcome">
+  <p class="eyebrow">User guide · Mac</p>
+  <h1>We Eat Robots User Guide</h1>
+  <p class="lede">We Eat Robots lives in the notch. It sees which AI sessions you work in, times the intervals you choose to work in, counts the rest you owe yourself, and holds you to taking it.</p>
+  <p>The app has one loop: pick a session, work an interval, take the rest that is due. The number of sessions you have open stands at the top left of every screen, because fewer is better.</p>
+  <p>This guide describes the app as it works on 17 December 2026. The pictures are the app's own drawings of each screen, filled with a sample day.</p>
+
+  <h3>Colors and marks</h3>
+  <ul class="terms">
+    <li><b>Yellow</b><span>Your interval, and the one button to press next.</span></li>
+    <li><b>Pink, with a cup</b><span>Rest: what is due, the Break button once it matters, and breaks on the day's line.</span></li>
+    <li><b>Black on a yellow bar</b><span>Time in other sessions during the interval.</span></li>
+    <li><b>Hatching</b><span>A meeting.</span></li>
+    <li><b>Flag</b><span>The day's finish: checkered for a soft stop, solid for a hard stop.</span></li>
+  </ul>
+
+  <h3>Words the app uses</h3>
+  <ul class="terms">
+    <li><b>Interval</b><span>A stretch of work you start, with a length. The length is a target: the interval runs on past it until you end it.</span></li>
+    <li><b>Timebox</b><span>An interval that stops at its length and takes a committed break for the rest that is due.</span></li>
+    <li><b>Session</b><span>One AI conversation, in the Claude desktop app, a terminal, Rex, or Codex. It carries the name it has there.</span></li>
+    <li><b>Linked sessions</b><span>Sessions that belong together, such as a session and the ones it started. Moving between them is not multitasking, and they count once in WIP.</span></li>
+    <li><b>WIP</b><span>Work in progress: the sessions open right now.</span></li>
+    <li><b>Rest due</b><span>The rest you owe yourself, in minutes. It grows while you are at the screen and shrinks while you rest.</span></li>
+  </ul>
+</section>
+
+<section id="quick-start">
+  <p class="eyebrow">Get started</p>
+  <h2>Quick start</h2>
+  <ol class="steps">
+    <li><b>Open the island.</b> Rest the pointer on the notch for a moment. A display without a notch gets one drawn at the top center.</li>
+    <li><b>Check the finish.</b> At the first open of the day the finish stands on top. <b>Set finish</b> confirms it.</li>
+    <li><b>Start an interval.</b> Pick a session, set a length, and press <b>Start</b>. Or go to the session itself: the island offers an interval on it.</li>
+    <li><b>Rest.</b> When the cup in the top row is full, press <b>Break</b>.</li>
+  </ol>
+  <div class="note"><p class="label">Capture</p><p>The app reads your Claude Code sessions through a plugin in each Claude Code profile. A session started before the plugin was enabled picks it up after <code>/reload-plugins</code>.</p></div>
+</section>
+
+<section id="island">
+  <p class="eyebrow"><span>1</span>Screens</p>
+  <h2>The island</h2>
+  <p>The island hangs from the notch on every display. It shows one screen at a time, and the app picks it from what is happening.</p>
+
+  <h3>Closed</h3>
+  <div class="pair">
+    <figure><img src="img/closed-running.png" alt="The closed island during an interval"><figcaption>An interval: its line fills to the target. The ring empties as time goes to other sessions.</figcaption></figure>
+    <figure><img src="img/closed-strong.png" alt="The closed island with a full cup"><figcaption>The pink cup fills as rest comes due.</figcaption></figure>
+  </div>
+  <div class="pair">
+    <figure><img src="img/closed-meeting.png" alt="The closed island during a meeting"><figcaption>A meeting: a hatched line, and the time you have been in it.</figcaption></figure>
+    <figure><img src="img/closed-asleep.png" alt="The closed island with the sleeping robot"><figcaption>The robot sleeps when you seem to be away.</figcaption></figure>
+  </div>
+  <ul>
+    <li><b>Other sessions</b> that took 15 seconds or more of the interval add a thin line each. They fold away when the pointer comes near.</li>
+    <li><b>Past the target</b> the line runs on to the right of the island.</li>
+    <li><b>Work outside an interval</b> draws as an empty line. Open the island to see which session it counts on.</li>
+  </ul>
+
+  <h3>The offer</h3>
+  <p>Go to a session while nothing runs and the island offers an interval on it for a minute. <b>Start</b> begins it. A click on the length opens the kinds and the lengths; with Timebox picked, it also says how long the break will be.</p>
+  <figure class="island"><img src="img/offer-timebox.png" alt="The offer under the notch with Timebox picked"></figure>
+
+  <h3>At the target</h3>
+  <p>A sound plays, and a row shows the time reached with <b>End</b>, or <b>Break</b> once rest is strong. The interval runs on either way.</p>
+  <figure class="island"><img src="img/target-row.png" alt="The row an interval shows at its target"></figure>
+
+  <h3>The top row</h3>
+  <p>The same on every screen. Left: the robot and WIP. Right: rest due, the finish, and the gear for Settings. A click on the finish changes it.</p>
+</section>
+
+<section id="home">
+  <p class="eyebrow"><span>2</span>Screens</p>
+  <h2>Home</h2>
+  <p>Home shows when nothing runs. It is also where you set up the next interval.</p>
+  <figure class="island"><img src="img/home.png" alt="Home, with the day's line, the open sessions, and the setup"></figure>
+  <ul>
+    <li><b>The day's line:</b> intervals, breaks, and meetings so far, what is still ahead, and the finish. The thin black line is screen time outside an interval.</li>
+    <li><b>The sessions:</b> everything open now, the last one you worked in on top, each with its time today. A bracket joins linked sessions. The cross closes a session. A right-click links it to another one, or unlinks it.</li>
+    <li><b>The field</b> finds any session, also from earlier days. A name that matches nothing starts a session of that name, for work with no chat.</li>
+    <li><b>New session</b> starts an interval that takes the first session you work in.</li>
+    <li><b>The setup:</b> the kind, the length, and the time it ends. Drag the line, or use <kbd>Control-Option-Left</kbd> and <kbd>Right</kbd>.</li>
+    <li><b>Break</b> takes a break now. The lock beside it makes it a committed one.</li>
+  </ul>
+
+  <h3>After an interval</h3>
+  <p>The interval that just ended stands on top with its share on its session, its length, and where the time went. The check beside the session closes it for today, which takes it out of WIP. The other sessions of the interval stand under it, linked ones first, each with its own check.</p>
+  <figure class="island"><img src="img/home-ended.png" alt="Home right after an interval"></figure>
+
+  <h3>Coordinate</h3>
+  <p>For time across many sessions: checking on them, answering, handing out work. No session is the main one, so nothing counts as a switch. The running screen lists the sessions you touched and leaves them apart.</p>
+  <figure class="island"><img src="img/coordination.png" alt="A coordination interval with the sessions it touched"></figure>
+</section>
+
+<section id="running">
+  <p class="eyebrow"><span>3</span>Screens</p>
+  <h2>The running interval</h2>
+  <figure class="island"><img src="img/running.png" alt="A running interval with three other sessions under it"></figure>
+  <ul>
+    <li><b>The bar:</b> yellow on the session, black elsewhere. The rows under it show where the black went, on the same scale.</li>
+    <li><b>End</b> ends the interval and leaves the session open. The check beside it also closes the session for today; sessions linked to it stay open.</li>
+    <li><b>Timebox</b> gives the interval a fixed end.</li>
+    <li><b>The timer</b> counts up in an interval and down in a Timebox.</li>
+  </ul>
+
+  <h3>The end of a Timebox</h3>
+  <p>At its limit a short countdown runs, then the committed break begins. <b>Start break</b> starts it at once.</p>
+  <figure class="island"><img src="img/grace.png" alt="The countdown at the end of a Timebox"></figure>
+
+  <h3>The side panel</h3>
+  <p>Anything that needs you during an interval stands in a panel at the right: rest due, a meeting that began, the finish, and a hard stop's last minutes. The interval stays where it is.</p>
+  <figure class="island"><img src="img/notice-rest.png" alt="Rest due in the side panel beside a running interval"></figure>
+</section>
+
+<section id="breaks">
+  <p class="eyebrow"><span>4</span>Screens</p>
+  <h2>Rest due and breaks</h2>
+  <p>Every 5 minutes at the screen add 1 minute of rest due. At 20 minutes the island asks you to take it.</p>
+  <ul>
+    <li><b>A recovery break</b> covers the screens in black. Any key or click asks whether to end it. What you did not rest stays due.</li>
+    <li><b>A committed break</b> covers the screens in pink until everything due is rested. Settings decides whether it has a way out: a button you hold.</li>
+  </ul>
+  <figure class="cover"><img src="img/cover-recovery-ask.png" alt="A recovery break's cover, asking whether to end it"></figure>
+
+  <h3>With Skydive at work</h3>
+  <p>Skydive needs to see the screen. When it works as a break begins, no cover comes up, and the break runs under the notch in pink. In a committed break, your own hands on the keyboard, the mouse, or the trackpad break it after a few seconds. Skydive's do not. In any other break, your own input asks whether to end it.</p>
+  <figure class="island"><img src="img/uncovered.png" alt="A committed break with no cover"></figure>
+  <p>When Skydive runs and a cover is up, <b>Let Skydive work</b> lifts the cover and keeps the break.</p>
+  <figure class="cover"><img src="img/cover-committed-agent.png" alt="A committed break's cover with the Let Skydive work button"></figure>
+</section>
+
+<section id="meetings">
+  <p class="eyebrow"><span>5</span>Screens</p>
+  <h2>Meetings</h2>
+  <p>With the calendar on in Settings, a meeting starts by itself at its calendar time. The closed island turns hatched and shows how long you have been in it.</p>
+  <figure class="island"><img src="img/meeting.png" alt="A running meeting"></figure>
+  <ul>
+    <li><b>End meeting</b> ends it at any time. So does starting an interval or a break.</li>
+    <li><b>When the call stops</b> or the calendar time passes, the island asks <b>Meeting over?</b> With no answer, the meeting ends by itself. While the call is still on, it runs on and does not ask.</li>
+    <li><b>Still in it</b> keeps the meeting going and asks again later.</li>
+    <li><b>During an interval</b> a meeting stands in the side panel: <b>Join</b> ends the interval and starts the meeting, <b>Not now</b> puts it away. Once you are on the call, the interval ends by itself.</li>
+  </ul>
+  <figure class="island"><img src="img/meeting-over.png" alt="The question whether a meeting is over"></figure>
+  <p>A calendar event is a meeting only when it has a call link (Zoom, Google Meet, Teams, and the like). A dinner, a school event, or a reminder is not, even when other people are on it.</p>
+</section>
+
+<section id="presence">
+  <p class="eyebrow"><span>6</span>Screens</p>
+  <h2>Still here?</h2>
+  <p>After a few minutes without you during an interval, the app asks once you are back. The dashed part of the bar is the time in question.</p>
+  <figure class="island"><img src="img/presence.png" alt="The question after a gap"></figure>
+  <ul>
+    <li><b>Still here</b> counts the gap as work.</li>
+    <li><b>Left at</b> ends the interval at that time and counts the gap as rest. The minus and the plus move the time.</li>
+  </ul>
+</section>
+
+<section id="finish">
+  <p class="eyebrow"><span>7</span>Screens</p>
+  <h2>The finish</h2>
+  <p>A day has a soft stop, a hard stop, or no stop. Click the finish in the top row to change it, also during an interval.</p>
+  <figure class="island"><img src="img/finish.png" alt="The question at a soft stop"></figure>
+  <ul>
+    <li><b>A soft stop</b> asks: more time, or <b>Stop for today</b>.</li>
+    <li><b>A hard stop</b> locks the screens. Once set, it only moves earlier. Unlocking takes 15 minutes.</li>
+    <li><b>The usual finish</b> comes from Settings and moves to the end of the day's last meeting when that is later.</li>
+  </ul>
+  <figure class="cover"><img src="img/cover-lock.png" alt="The day's lock"></figure>
+</section>
+
+<section id="settings">
+  <p class="eyebrow"><span>8</span>Screens</p>
+  <h2>Settings</h2>
+  <p>The gear opens Settings on the island. <b>Capture</b> opens the window that says whether the collector runs, with the button that stops it.</p>
+  <figure class="island"><img src="img/settings.png" alt="Settings"></figure>
+</section>
+
+<section id="shortcuts">
+  <p class="eyebrow">Reference</p>
+  <h2>Shortcuts</h2>
+  <ul>
+    <li><kbd>Control-Option-S</kbd> starts the offer, or opens Home with the cursor in the field. Pressed again, it starts the interval.</li>
+    <li><kbd>Control-Option-Left</kbd> and <kbd>Right</kbd> step the length.</li>
+    <li><kbd>Control-Option-E</kbd> opens and closes the island.</li>
+    <li><kbd>Control-Option-B</kbd> takes a break.</li>
+  </ul>
+</section>
+
+<section id="counting">
+  <p class="eyebrow">Reference</p>
+  <h2>How time is counted</h2>
+  <ul>
+    <li><b>Screen time</b> is time with your own input, or with a call or dictation on the microphone. Skydive's clicks and typing are not yours and do not count.</li>
+    <li><b>Rest</b> is time under a cover, with the screen locked, or away.</li>
+    <li><b>A glance</b> at another session of under 15 seconds is not a switch.</li>
+    <li><b>A session is open</b> from your first prompt in it today until you close it, archive it, or its last process ends.</li>
+  </ul>
+  <h3>What the app records</h3>
+  <p>Which sessions run, when you prompt them, and when you are at the computer: names and times. Never the text of a prompt or a reply. Everything stays on this Mac.</p>
+</section>
+
+<section id="unstuck">
+  <p class="eyebrow">Reference</p>
+  <h2>Getting unstuck</h2>
+  <ul>
+    <li><b>The island does not show:</b> open the app again, or click its Dock icon.</li>
+    <li><b>A session is missing:</b> run <code>/reload-plugins</code> in it, then send a prompt.</li>
+    <li><b>Capture seems off:</b> open Settings, then Capture.</li>
+    <li><b>Quitting</b> closes the island and leaves capture running, so no time is lost. "Stop capture and quit" in the capture window stops both.</li>
+  </ul>
+  <p class="small">The app keeps its data in <code>~/Library/Application Support/WeEatRobots/</code>.</p>
+</section>
+</main>
+</div>
+</body>
+</html>

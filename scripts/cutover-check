@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+"""Rehearses the cutover end to end in a throwaway home with `cutover` itself: a copy of
+the live store (SQLite backup API, read-only) and the live binaries as the "old" install;
+the old collector running; preflight, backup, a two-profile scope, stop-old by identity,
+a hook line spooled while nothing runs, install into a temporary Applications folder,
+launch through LaunchServices, the spool drained by the app's collector, quit the app,
+rollback to the old collector on the same store, and a hook line stored after it.
+
+  cutover-check [--app PATH]   (default dist/<name>.app, named by the build setting)
+
+Home /tmp/fs46-cutover-<pid>. Every process is stopped by its identity; the home is left
+for review. The live home is only read.
+"""
+import json
+import os
+import shutil
+import signal
+import socket
+import sqlite3
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import buildsetting  # noqa: E402
+
+APP_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CUTOVER = os.path.join(APP_DIR, "scripts", "cutover")
+LIVE = os.path.expanduser("~/Library/Application Support/WeEatRobots")
+
+
+def check(cond, what):
+    print(("ok    " if cond else "FAIL  ") + what)
+    if not cond:
+        raise SystemExit(1)
+
+
+def identity(pid):
+    lstart = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    exe = subprocess.run(["ps", "-o", "comm=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    return (" ".join(lstart.split()), exe) if lstart else None
+
+
+def req(sock, obj):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(3)
+    s.connect(sock)
+    s.sendall((json.dumps(obj) + "\n").encode())
+    s.shutdown(socket.SHUT_WR)
+    data = b""
+    while True:
+        c = s.recv(65536)
+        if not c:
+            break
+        data += c
+    s.close()
+    return json.loads(data) if data.strip() else {}
+
+
+def wait(pred, secs=10.0):
+    end = time.time() + secs
+    while time.time() < end:
+        if pred():
+            return True
+        time.sleep(0.2)
+    return pred()
+
+
+def step(*args):
+    r = subprocess.run([sys.executable, CUTOVER, *args], capture_output=True, text=True)
+    print("      " + (r.stdout.strip() or r.stderr.strip()).replace("\n", "\n      "))
+    return r
+
+
+def events(db, eid=None):
+    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    n = con.execute("SELECT count(*) FROM event" + (" WHERE id = ?" if eid else ""), (eid,) if eid else ()).fetchone()[0]
+    con.close()
+    return n
+
+
+def hook_line(home, eid):
+    return {"id": eid, "ts": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime()), "event": "Stop",
+            "session_id": "cutover-check", "config_dir": os.path.join(home, "profile-personal"),
+            "cwd": os.path.join(home, "repo"), "claude_pid": 1}
+
+
+def main(argv):
+    APP_NAME = buildsetting.load()["app"]
+    app = os.path.realpath(argv[argv.index("--app") + 1]) if "--app" in argv else buildsetting.default_app()
+    home = f"/tmp/fs46-cutover-{os.getpid()}"
+    dest = os.path.join(home, "Applications")
+    for d in ("bin", "spool", "profile-personal/sessions", "profile-work/sessions", "repo", "Applications"):
+        os.makedirs(os.path.join(home, d))
+    for name in ("sprinter-capture", "sprinter"):  # the phase 2 binaries keep their older names
+        shutil.copy2(os.path.join(LIVE, "bin", name), os.path.join(home, "bin", name))
+    src = sqlite3.connect(f"file:{os.path.join(LIVE, 'store.sqlite')}?mode=ro", uri=True)
+    dst = sqlite3.connect(os.path.join(home, "store.sqlite"))
+    src.backup(dst)
+    src.close()
+    dst.close()
+    with open(os.path.join(home, "scope.json"), "w") as f:
+        json.dump({"version": 1, "config_dirs": [os.path.join(home, "profile-personal")], "deny_paths": [os.path.join(home, "repo-denied")]}, f)
+    env = dict(os.environ, WER_HOME=home, FOCUS_SPRINTER_HOME=home)  # the old collector reads the older variable
+    sock = os.path.join(home, "capture.sock")
+    db = os.path.join(home, "store.sqlite")
+    started = []
+    try:
+        # Started detached with nohup, as the live one was, so it is nobody's child here.
+        subprocess.run(["/bin/sh", "-c", 'nohup "$0" >> "$1" 2>&1 < /dev/null &',
+                        os.path.join(home, "bin", "sprinter-capture"), os.path.join(home, "capture.log")], env=env, check=True)
+        check(wait(lambda: os.path.exists(sock)), "the old collector runs as the live one")
+        old_pid = json.loads(subprocess.run([os.path.join(home, "bin", "sprinter"), "status", "--json"], env=env,
+                                            capture_output=True, text=True).stdout)["collector"]["pid"]
+        ident = identity(old_pid)
+        started.append((old_pid, ident))
+
+        check(step("preflight", "--app", app, "--home", home).returncode == 0, "preflight")
+        check(step("backup", "--home", home).returncode == 0, "backup")
+        check(step("scope", "--home", home, "--config-dir", os.path.join(home, "profile-personal"),
+                   "--config-dir", os.path.join(home, "profile-work")).returncode == 0, "scope: both profiles, no denied folder")
+        wrong = step("stop-old", "--home", home, "--pid", str(old_pid), "--exe", "/elsewhere/wer-capture", "--started", ident[0])
+        check(wrong.returncode != 0 and identity(old_pid) == ident, "stop-old refuses a wrong identity and signals nothing")
+        check(step("stop-old", "--home", home, "--pid", str(old_pid), "--exe", ident[1], "--started", ident[0]).returncode == 0,
+              "stop-old stops the old collector by its identity")
+        spooled = f"cutover-check-spooled-{os.getpid()}"
+        with open(os.path.join(home, "spool", "events.jsonl"), "a") as f:
+            f.write(json.dumps(hook_line(home, spooled)) + "\n")
+        before = events(db)
+        check(step("install", "--app", app, "--dest", dest).returncode == 0
+              and os.path.isdir(os.path.join(dest, APP_NAME)), "install into the Applications folder")
+        q = subprocess.run(["xattr", "-p", "com.apple.quarantine", os.path.join(dest, APP_NAME)], capture_output=True)
+        check(q.returncode != 0, "the installed bundle carries no quarantine attribute")
+        check(step("launch", "--dest", dest, "--home", home).returncode == 0, "launch: the installed app starts its collector")
+        check(wait(lambda: events(db, spooled) == 1), "the spooled hook line is drained into the store")
+        check(events(db) == before + 1, "no event lost or added beyond the spooled one")
+        appexe = os.path.join(dest, APP_NAME, "Contents", "MacOS", "WeEatRobots")
+        pids = subprocess.run(["pgrep", "-f", appexe], capture_output=True, text=True).stdout.split()
+        check(len(pids) == 1, "one app process")
+        app_ident = identity(int(pids[0]))
+        started.append((int(pids[0]), app_ident))
+        check(step("rollback", "--dest", dest, "--home", home).returncode != 0, "rollback refuses while the app runs")
+        os.kill(int(pids[0]), signal.SIGTERM)
+        check(wait(lambda: identity(int(pids[0])) is None), "the app quits; capture keeps running")
+        check(isinstance(req(sock, {"cmd": "version"}).get("build"), str), "the app's collector still answers")
+        check(step("rollback", "--dest", dest, "--home", home).returncode == 0, "rollback to the old collector")
+        after = f"cutover-check-after-{os.getpid()}"
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.connect(sock)
+        s.sendall((json.dumps(hook_line(home, after)) + "\n").encode())
+        s.close()
+        check(wait(lambda: events(db, after) == 1) and events(db, spooled) == 1,
+              "the old collector stores on the same store; the event captured after the cutover is still there")
+        pong = subprocess.run(["pgrep", "-f", os.path.join(home, "bin", "sprinter-capture")], capture_output=True, text=True).stdout.split()
+        for p in pong:
+            started.append((int(p), identity(int(p))))
+        print(f"cutover-check: all checks passed (home {home})")
+    finally:
+        for pid, ident in started:
+            if ident and identity(pid) == ident:
+                os.kill(pid, signal.SIGTERM)
+                wait(lambda: identity(pid) is None, 5)
+        # the app's collector, if a step failed before the rollback stopped it
+        try:
+            v = req(sock, {"cmd": "version"})
+            if v.get("exe", "").startswith(dest):
+                req(sock, {"cmd": "shutdown", "expect": {k: v[k] for k in ("build", "pid", "started_at", "home")}})
+        except OSError:
+            pass
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

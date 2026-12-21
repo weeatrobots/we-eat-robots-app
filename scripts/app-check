@@ -1,0 +1,204 @@
+#!/usr/bin/env python3
+"""Checks the packaged app in a throwaway home: the app starts the
+collector it carries, capture outlives the app, a relaunch reuses the collector, a
+second collector is refused, Stop capture stops it, and a collector from before the
+version command or from another build is refused or offered for replacement, never
+stopped silently. The app's island shows on screen for a few seconds per launch.
+
+  app-check [--app PATH]     (default dist/<name>.app, named by the build setting;
+                             build it with package-app)
+
+The home is /tmp/fs46-app-check-<pid>; every process started is stopped by its pid,
+start time and executable, and the home is left for inspection.
+"""
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import buildsetting  # noqa: E402
+
+APP_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def check(cond, what):
+    print(("ok    " if cond else "FAIL  ") + what)
+    if not cond:
+        raise SystemExit(1)
+
+
+def identity(pid):
+    lstart = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    exe = subprocess.run(["ps", "-o", "comm=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    return (" ".join(lstart.split()), exe) if lstart else None
+
+
+def req(sock, obj, timeout=2):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    s.connect(sock)
+    s.sendall((json.dumps(obj) + "\n").encode())
+    s.shutdown(socket.SHUT_WR)
+    data = b""
+    while True:
+        c = s.recv(65536)
+        if not c:
+            break
+        data += c
+    s.close()
+    return json.loads(data)
+
+
+def answers(sock):
+    try:
+        return req(sock, {"cmd": "ping"}).get("ok") is True
+    except OSError:
+        return False
+
+
+def wait(pred, secs=8.0):
+    end = time.time() + secs
+    while time.time() < end:
+        if pred():
+            return True
+        time.sleep(0.1)
+    return pred()
+
+
+class Owned:
+    """Processes this check started, stopped only while pid, start time and executable match."""
+    def __init__(self):
+        self.procs = []
+        self.children = {}
+
+    def add(self, pid, exe, child=None):
+        ident = identity(pid)
+        if ident:
+            self.procs.append((pid, ident))
+        if child is not None:
+            self.children[pid] = child
+        return pid
+
+    def stop(self, pid):
+        for p, ident in list(self.procs):
+            if p == pid:
+                if identity(p) == ident:
+                    os.kill(p, signal.SIGTERM)
+                    if p in self.children:          # reap our own child, so it is not left a zombie
+                        try:
+                            self.children.pop(p).wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            pass
+                    wait(lambda: identity(p) is None, 5)
+                self.procs.remove((p, ident))
+
+    def stop_all(self):
+        for p, _ in list(self.procs):
+            self.stop(p)
+
+
+def main(argv):
+    app = os.path.realpath(argv[argv.index("--app") + 1]) if "--app" in argv else buildsetting.default_app()
+    exe = os.path.join(app, "Contents", "MacOS", "WeEatRobots")
+    carried = os.path.join(app, "Contents", "Resources", "bin", "wer-capture")
+    cli = os.path.join(app, "Contents", "Resources", "bin", "wer")
+    manifest = json.load(open(os.path.join(app, "Contents", "Resources", "build.json")))
+    home = f"/tmp/fs46-app-check-{os.getpid()}"
+    os.makedirs(os.path.join(home, "empty-config", "sessions"))
+    with open(os.path.join(home, "scope.json"), "w") as f:
+        json.dump({"version": 1, "config_dirs": [os.path.join(home, "empty-config")], "deny_paths": []}, f)
+    env = dict(os.environ, WER_HOME=home)
+    sock = os.path.join(home, "capture.sock")
+    owned = Owned()
+    applog = open(os.path.join(home, "app.log"), "a")
+
+    def launch():
+        p = subprocess.Popen([exe], env=env, stdout=applog, stderr=applog, stdin=subprocess.DEVNULL, start_new_session=True)
+        time.sleep(0.3)
+        return owned.add(p.pid, exe, p)
+
+    def log():
+        return open(os.path.join(home, "app.log")).read()
+
+    try:
+        a1 = launch()
+        check(wait(lambda: answers(sock)), "opening the app starts a collector")
+        v = req(sock, {"cmd": "version"})
+        check(v["exe"] == carried and v["build"] == manifest["binaries"]["Contents/Resources/bin/wer-capture"],
+              "it is the collector the app carries, its build the bundle's")
+        collector = owned.add(v["pid"], carried)
+        check(wait(lambda: "started: true" in log()), "the app reports capture started")
+        owned.stop(a1)
+        time.sleep(1)
+        check(answers(sock) and req(sock, {"cmd": "version"})["pid"] == v["pid"], "capture keeps running after the app quits")
+        a2 = launch()
+        check(wait(lambda: "started: false" in log()), "a relaunch reuses the running collector")
+        check(req(sock, {"cmd": "version"})["pid"] == v["pid"], "still one collector, the same pid")
+        second = subprocess.run([carried], env=env, capture_output=True, text=True, timeout=10)
+        check(second.returncode != 0 and "another collector" in second.stderr, "a second collector on the home is refused")
+        unbound = req(sock, {"cmd": "shutdown"})
+        stale = req(sock, {"cmd": "shutdown", "expect": {"build": v["build"], "pid": v["pid"] + 1,
+                                                         "started_at": v["started_at"], "home": v["home"]}})
+        check("error" in unbound and "error" in stale and answers(sock),
+              "a shutdown naming no collector, or another one, is refused and capture runs on")
+        out = subprocess.run([cli, "shutdown"], env=env, capture_output=True, text=True)
+        check(out.returncode == 0 and wait(lambda: not answers(sock)) and wait(lambda: identity(v["pid"]) is None),
+              "Stop capture (bound to the collector's identity) stops it")
+        owned.procs = [(p, i) for p, i in owned.procs if p != collector]
+        check(wait(lambda: "Capture stopped: collector pid " + str(v["pid"]) in log(), 6),
+              "the running app notices and reports capture stopped")
+        time.sleep(2.5)
+        check(not answers(sock), "and restarts nothing by itself")
+        owned.stop(a2)
+
+        # A collector from before the version command: answers ping only.
+        os.unlink(sock) if os.path.exists(sock) else None
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(sock)
+        srv.listen(8)
+        srv.settimeout(0.2)
+        a3 = launch()
+        end = time.time() + 6
+        while time.time() < end and "from before this app" not in log():
+            try:
+                c, _ = srv.accept()
+                data = b""
+                c.settimeout(1)
+                while not data.endswith(b"\n"):
+                    chunk = c.recv(4096)
+                    if not chunk:
+                        break
+                    data += chunk
+                cmd = json.loads(data or b"{}").get("cmd")
+                c.sendall((json.dumps({"ok": True} if cmd == "ping" else {"error": "unknown command " + str(cmd)}) + "\n").encode())
+                c.close()
+            except socket.timeout:
+                pass
+        check("from before this app" in log(), "an older collector is refused with a message, not stopped")
+        srv.close()
+        os.unlink(sock)
+        owned.stop(a3)
+
+        # A collector of another build: offered for replacement.
+        other = os.path.join(subprocess.run(["swift", "build", "-c", "release", "--package-path", APP_DIR, "--show-bin-path"],
+                                            capture_output=True, text=True, check=True).stdout.strip(), "wer-capture")
+        p = subprocess.Popen([other], env=env, stdout=applog, stderr=applog, stdin=subprocess.DEVNULL, start_new_session=True)
+        owned.add(p.pid, other, p)
+        check(wait(lambda: answers(sock)), "a collector of another build runs")
+        before = log().count("offerReplace")
+        a4 = launch()
+        check(wait(lambda: log().count("offerReplace") > before), "the app offers to replace it and leaves it running")
+        check(answers(sock) and req(sock, {"cmd": "version"})["pid"] == p.pid, "the other build is still the one running")
+        owned.stop(a4)
+        owned.stop(p.pid)
+        print(f"app-check: all checks passed (home {home})")
+    finally:
+        owned.stop_all()
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

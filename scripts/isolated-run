@@ -1,0 +1,231 @@
+#!/usr/bin/env python3
+"""Run the current build beside the live collector, on a copy of its store.
+
+  scripts/isolated-run start     copy the live store, start an isolated collector and the shadow feed
+  scripts/isolated-run resume    install this build and start both again on the existing isolated store
+  scripts/isolated-run status    `wer status` of the isolated collector
+  scripts/isolated-run report    chains created during the run and the lines they joined
+  scripts/isolated-run stop      stop the isolated collector and the feed
+
+The isolated home is `~/Library/Application Support/WeEatRobots-isolated/`. `start`
+copies the live store with SQLite's backup API from a read-only connection, copies
+the live scope, installs this build's release binaries in the isolated `bin/`, and
+starts the collector there with WER_HOME set, on its own socket.
+`shadow-feed` then forwards each event the live collector stores after the copy, so
+chains, prompts and turns created during the run reach the isolated Day as they
+happen. The live collector, its store and its binaries are only read.
+
+Each process is recorded with its start time and command; `stop` signals a pid only
+when both still match, waits until both processes are gone, and otherwise fails
+without signalling anything.
+"""
+import json
+import os
+import shutil
+import signal
+import socket
+import sqlite3
+import subprocess
+import sys
+import time
+
+APP = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SUPPORT = os.path.join(os.path.expanduser("~"), "Library", "Application Support")
+LIVE = os.path.join(SUPPORT, "WeEatRobots")
+ISO = os.path.join(SUPPORT, "WeEatRobots-isolated")
+RUN = os.path.join(ISO, "run.json")
+
+
+def ask(req):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(30)
+    s.connect(os.path.join(ISO, "capture.sock"))
+    s.sendall((json.dumps(req) + "\n").encode())
+    s.shutdown(socket.SHUT_WR)
+    data = b""
+    while True:
+        c = s.recv(65536)
+        if not c:
+            break
+        data += c
+    return json.loads(data)
+
+
+def identity(pid):
+    """Start time and command of a live process, or None."""
+    p = subprocess.run(["ps", "-o", "lstart=,command=", "-p", str(pid)], capture_output=True, text=True)
+    out = p.stdout.strip()
+    return out or None
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def ping():
+    try:
+        return ask({"cmd": "ping"}).get("ok") is True
+    except OSError:
+        return False
+
+
+def launch(after):
+    env = dict(os.environ, WER_HOME=ISO)
+    with open(os.path.join(ISO, "capture.log"), "a") as log:
+        cap = subprocess.Popen([os.path.join(ISO, "bin", "wer-capture")], env=env, stdout=log, stderr=log,
+                               stdin=subprocess.DEVNULL, start_new_session=True)
+    for _ in range(100):
+        if ping():
+            break
+        time.sleep(0.1)
+    if not ping():
+        cap.terminate()
+        sys.exit(f"isolated-run: the isolated collector did not answer (see {ISO}/capture.log); stopped it")
+    with open(os.path.join(ISO, "feed.log"), "a") as log:
+        feed = subprocess.Popen([os.path.join(APP, "scripts", "shadow-feed"), "--live", os.path.join(LIVE, "store.sqlite"),
+                                 "--after", str(after), "--to", ISO], stdout=log, stderr=log,
+                                stdin=subprocess.DEVNULL, start_new_session=True)
+    time.sleep(1.5)
+    if feed.poll() is not None:
+        cap.terminate()
+        sys.exit(f"isolated-run: the shadow feed exited at once (see {ISO}/feed.log); stopped the collector")
+    return {"collector_pid": cap.pid, "collector_id": identity(cap.pid),
+            "feed_pid": feed.pid, "feed_id": identity(feed.pid)}
+
+
+def install():
+    subprocess.run(["swift", "build", "-c", "release", "--package-path", APP], check=True, stdout=subprocess.DEVNULL)
+    bindir = subprocess.run(["swift", "build", "-c", "release", "--package-path", APP, "--show-bin-path"],
+                            check=True, capture_output=True, text=True).stdout.strip()
+    for b in ("wer-capture", "wer"):
+        shutil.copy2(os.path.join(bindir, b), os.path.join(ISO, "bin", b))
+
+
+def refuse_if_running():
+    if os.path.exists(RUN):
+        run = json.load(open(RUN))
+        for k in ("collector", "feed"):
+            pid = run.get(f"{k}_pid")
+            if pid and identity(pid) and identity(pid) == run.get(f"{k}_id"):
+                sys.exit(f"isolated-run: the isolated {k} (pid {pid}) is still running; `stop` first")
+    if ping():
+        sys.exit("isolated-run: a collector answers on the isolated socket; stop it first")
+
+
+def start():
+    refuse_if_running()
+    os.makedirs(os.path.join(ISO, "bin"), mode=0o700, exist_ok=True)
+    os.chmod(ISO, 0o700)
+    if os.path.exists(os.path.join(ISO, "store.sqlite")):
+        sys.exit(f"isolated-run: {ISO}/store.sqlite exists from an earlier run; `resume`, or move it away first")
+    install()
+    shutil.copy2(os.path.join(LIVE, "scope.json"), os.path.join(ISO, "scope.json"))
+    src = sqlite3.connect(f"file:{os.path.join(LIVE, 'store.sqlite')}?mode=ro", uri=True)
+    dst = sqlite3.connect(os.path.join(ISO, "store.sqlite"))
+    src.backup(dst)
+    after = dst.execute("SELECT coalesce(max(rowid), 0) FROM event").fetchone()[0]
+    dst.close()
+    src.close()
+    os.chmod(os.path.join(ISO, "store.sqlite"), 0o600)
+    run = {"started_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "started_utc": time.time(), "copied_through_rowid": after}
+    run.update(launch(after))
+    with open(RUN, "w") as f:
+        json.dump(run, f, indent=1)
+    print(f"isolated collector pid {run['collector_pid']} answers; shadow feed pid {run['feed_pid']}; "
+          f"live events after row {after} are forwarded")
+
+
+def resume():
+    refuse_if_running()
+    run = json.load(open(RUN))
+    install()
+    run.update(launch(run["copied_through_rowid"]))
+    run["resumed_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    with open(RUN, "w") as f:
+        json.dump(run, f, indent=1)
+    print(f"resumed: isolated collector pid {run['collector_pid']} answers; shadow feed pid {run['feed_pid']}")
+
+
+def stop():
+    run = json.load(open(RUN))
+    targets = []
+    for k in ("feed", "collector"):
+        pid, saved = run.get(f"{k}_pid"), run.get(f"{k}_id")
+        now = identity(pid) if pid else None
+        if now is None:
+            print(f"{k}: pid {pid} is not running")
+        elif saved is None or now != saved:
+            sys.exit(f"isolated-run: pid {pid} is not the recorded isolated {k} (recorded {saved!r}, found {now!r}); "
+                     "nothing was signalled")
+        else:
+            targets.append((k, pid))
+    for k, pid in targets:
+        os.kill(pid, signal.SIGTERM)
+    for _ in range(50):
+        if not any(alive(pid) for _, pid in targets):
+            break
+        time.sleep(0.1)
+    still = [f"{k} {pid}" for k, pid in targets if alive(pid)]
+    if still:
+        sys.exit(f"isolated-run: still running after SIGTERM: {', '.join(still)}")
+    for k, pid in targets:
+        print(f"stopped {k} {pid}")
+
+
+def status():
+    subprocess.run([os.path.join(ISO, "bin", "wer"), "status"], env=dict(os.environ, WER_HOME=ISO))
+
+
+def report():
+    run = json.load(open(RUN))
+    since = run["started_utc"]
+    st = ask({"cmd": "status"})
+    trails = ask({"cmd": "trails"})["trails"]
+    day = ask({"cmd": "day"})
+    if "error" in day:
+        sys.exit(f"isolated-run: {day['error']}")
+    # every line a session has been on today, in the Day's order (a merge moves sessions)
+    lines_of = {}
+    for l in day["lines"]:
+        for s in l["sessions"]:
+            lines_of.setdefault(s, []).append(f"{l['id']}({l['state']})")
+    db = sqlite3.connect(f"file:{os.path.join(ISO, 'store.sqlite')}?mode=ro", uri=True)
+    first = dict(db.execute("SELECT session_id, min(ts) FROM prompt WHERE kind = 'human' GROUP BY session_id").fetchall())
+    outcomes = dict(db.execute("""
+        SELECT p.session_id, group_concat(d.outcome) FROM day_prompt d JOIN prompt p ON p.uuid = d.uuid GROUP BY p.session_id
+        """).fetchall())
+
+    def epoch(t):
+        import datetime
+        return datetime.datetime.fromisoformat(t.replace("Z", "+00:00")).timestamp()
+
+    print(f"run since {run['started_at']}; Day {day['day']['id']}, {len(day['lines'])} lines, "
+          f"{len(day['switches'])} changes of active line, pending prompts {len(day.get('pending_prompts', []))}")
+    print(f"feed: {open(os.path.join(ISO, 'feed.log')).read().strip().splitlines()[-1] if os.path.exists(os.path.join(ISO, 'feed.log')) else 'no log'}")
+    new = 0
+    for t in trails:
+        sessions = t["sessions"]
+        if not any(s in first and epoch(first[s]) >= since for s in sessions):
+            continue
+        new += 1
+        links = ", ".join(l["type"] for l in t["links"])
+        lines = "; ".join(f"{s[:8]} on {', '.join(lines_of.get(s, ['no line']))}" for s in sessions)
+        print(f"  trail {'+'.join(s[:8] for s in sessions)}: links [{links}] -> {lines}; "
+              + "; ".join(f"{s[:8]} {outcomes.get(s, 'no prompt handled')}" for s in sessions))
+    print(f"{new} trail(s) with a session first prompted during the run")
+    by = day["totals"].get("active_s_by_resolution", {})
+    print("active by resolution: " + ", ".join(f"{k} {v:.0f} s" for k, v in sorted(by.items())))
+    print(f"checks: {day['checks']}")
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+    {"start": start, "resume": resume, "stop": stop, "status": status, "report": report}.get(cmd, lambda: sys.exit(__doc__.strip()))()
+
+
+if __name__ == "__main__":
+    main()

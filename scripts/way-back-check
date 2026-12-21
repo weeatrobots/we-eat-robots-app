@@ -1,0 +1,239 @@
+#!/usr/bin/env python3
+"""Checks the way back from sessions first on a copy of the live store, never the store.
+
+Sessions first (docs/plans/2026-11-20-sessions-first-proposal.md) keeps everything in the
+task tables plus one new table, so the version from before it can still run on the store.
+This proves it:
+
+1. copies the live store with SQLite's backup API from a read-only connection into
+   /tmp/wer-wayback-<pid>/;
+2. runs the new collector on the copy: the store moves to the new schema, with a backup
+   of the earlier one taken first;
+3. marks the copy's open Day as counted in sessions (the next morning's Day, in effect)
+   and, through the new collector, makes a group, closes a session, and runs a
+   coordination interval to Done;
+4. runs the old collector (the version before sessions first) on that store: it starts,
+   answers the strip and the Day's export, shows the group as a task with its sessions,
+   and runs an interval of its own;
+5. runs the new collector again: it reads what the old one wrote.
+
+  way-back-check --new DIR --old DIR [--live DIR]
+
+`--new` and `--old` are folders that hold `wer-capture` and `wer`, or their older names (a build
+folder, or an app's Contents/Resources/bin). The scope of every run is an empty config
+folder, so no Claude Code session is read. Every process started is stopped by its pid,
+start time and executable. Nothing in the live home is written; the copy and a
+report.json stay in /tmp for review.
+"""
+import json
+import os
+import shutil
+import signal
+import socket
+import sqlite3
+import subprocess
+import sys
+import time
+
+
+def check(cond, what):
+    print(("ok    " if cond else "FAIL  ") + what)
+    if not cond:
+        raise SystemExit(1)
+
+
+def identity(pid):
+    lstart = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    exe = subprocess.run(["ps", "-o", "comm=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    return (" ".join(lstart.split()), exe) if lstart else None
+
+
+def req(sock, obj):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(10)
+    s.connect(sock)
+    s.sendall((json.dumps(obj) + "\n").encode())
+    s.shutdown(socket.SHUT_WR)
+    data = b""
+    while True:
+        c = s.recv(65536)
+        if not c:
+            break
+        data += c
+    s.close()
+    return json.loads(data) if data.strip() else {}
+
+
+def answers(sock):
+    try:
+        return req(sock, {"cmd": "ping"}).get("ok") is True
+    except OSError:
+        return False
+
+
+def wait(pred, secs=10.0):
+    end = time.time() + secs
+    while time.time() < end:
+        if pred():
+            return True
+        time.sleep(0.1)
+    return pred()
+
+
+def run_collector(exe, env, sock, label):
+    log = open(os.path.join(env["WER_HOME"], f"{label.replace(' ', '-')}.log"), "a")
+    p = subprocess.Popen([exe], env=env, stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=True)
+    time.sleep(0.2)
+    ident = identity(p.pid)
+    check(ident is not None and wait(lambda: answers(sock)), f"{label}: the collector starts and answers")
+    return p, ident
+
+
+def stop(p, ident, sock, label):
+    if identity(p.pid) == ident:
+        os.kill(p.pid, signal.SIGTERM)
+    try:
+        p.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+    check(p.poll() is not None and not answers(sock), f"{label}: stopped by its identity")
+
+
+def scalar(db, sql, args=()):
+    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    try:
+        return con.execute(sql, args).fetchone()[0]
+    finally:
+        con.close()
+
+
+def settle(sock):
+    """Ends whatever the copy had running when it was taken, so an interval can start."""
+    flow = req(sock, {"cmd": "strip"}).get("flow") or {}
+    if flow.get("presence"):
+        req(sock, {"cmd": "presence", "action": "here", "gap": flow["presence"]["gap_id"]})
+    if flow.get("interval"):
+        req(sock, {"cmd": "interval", "action": "end"})
+    flow = req(sock, {"cmd": "strip"}).get("flow") or {}
+    if flow.get("break_now"):
+        req(sock, {"cmd": "rest", "action": "end", "way_out": True})
+    return req(sock, {"cmd": "strip"}).get("flow") or {}
+
+
+def main(argv):
+    def arg(name, default=None):
+        return os.path.realpath(argv[argv.index(name) + 1]) if name in argv else default
+    new, old = arg("--new"), arg("--old")
+    if not new or not old:
+        print(__doc__)
+        raise SystemExit(2)
+    live = arg("--live", os.path.expanduser("~/Library/Application Support/WeEatRobots"))
+    home = f"/tmp/wer-wayback-{os.getpid()}"
+    os.makedirs(os.path.join(home, "empty-config", "sessions"))
+    bins = {}
+    for label, folder in (("new", new), ("old", old)):
+        os.makedirs(os.path.join(home, f"{label}-bin"))
+        # A build from before the rename holds `sprinter-capture` and `sprinter`.
+        names = ("wer-capture", "wer") if os.path.exists(os.path.join(folder, "wer-capture")) else ("sprinter-capture", "sprinter")
+        for name in names:
+            shutil.copy2(os.path.join(folder, name), os.path.join(home, f"{label}-bin", name))
+        bins[label] = os.path.join(home, f"{label}-bin", names[0])
+    db = os.path.join(home, "store.sqlite")
+    src = sqlite3.connect(f"file:{os.path.join(live, 'store.sqlite')}?mode=ro", uri=True)
+    dst = sqlite3.connect(db)
+    src.backup(dst)
+    src.close()
+    dst.close()
+    with open(os.path.join(home, "scope.json"), "w") as f:
+        json.dump({"version": 1, "config_dirs": [os.path.join(home, "empty-config")], "deny_paths": []}, f)
+    env = dict(os.environ, WER_HOME=home, FOCUS_SPRINTER_HOME=home)  # an old build reads the older variable
+    sock = os.path.join(home, "capture.sock")
+    report = {"home": home}
+    schema_before = scalar(db, "PRAGMA user_version")
+    tasks_before = scalar(db, "SELECT count(*) FROM task")
+    print(f"copy: schema {schema_before}, {tasks_before} tasks, {scalar(db, 'SELECT count(*) FROM day')} days")
+
+    # 2. The new collector moves the store to its schema, with a backup first.
+    p, ident = run_collector(bins["new"], env, sock, "new collector")
+    report["new_version"] = req(sock, {"cmd": "version"})
+    stop(p, ident, sock, "new collector")
+    schema_new = scalar(db, "PRAGMA user_version")
+    check(schema_new > schema_before, f"the store moved from schema {schema_before} to {schema_new}")
+    backups = os.listdir(os.path.join(home, "backups")) if os.path.isdir(os.path.join(home, "backups")) else []
+    check(any(b.startswith(f"store-schema{schema_before}-") for b in backups), f"a backup of schema {schema_before} was taken first")
+    check(scalar(db, "SELECT count(*) FROM sqlite_master WHERE name = 'session_close'") == 1, "the store has the table session_close")
+    check(scalar(db, "SELECT count(*) FROM task") == tasks_before, "the task table is as it was")
+
+    # 3. The open Day counts in sessions, as the next morning's will.
+    con = sqlite3.connect(db)
+    day = con.execute("SELECT id FROM day WHERE released_at IS NULL ORDER BY opened_at DESC LIMIT 1").fetchone()
+    check(day is not None, "the copy has an open Day")
+    con.execute("UPDATE day SET policy = json_set(policy, '$.unit', 'sessions') WHERE id = ?", day)
+    con.commit()
+    con.close()
+    p, ident = run_collector(bins["new"], env, sock, "new collector, sessions Day")
+    flow = settle(sock)
+    check(flow.get("unit") == "sessions" and flow.get("stack") is not None, f"Day {day[0]} is counted in sessions and has a stack")
+    rows = [t for t in flow.get("tasks", []) if t.get("unit") == "session" and t.get("members") and not t.get("closed_at")]
+    check(len(rows) >= 3, f"the Day lists at least three open sessions ({len(rows)})")
+    onto, moved, shut = rows[0], rows[1], rows[2]
+    r = req(sock, {"cmd": "group", "action": "add", "session": moved["members"][0]["session"], "onto": onto["id"]})
+    check(r.get("ok") is True, f"group add: {r}")
+    r = req(sock, {"cmd": "session", "action": "close", "line": shut["id"]})
+    check(r.get("ok") is True, f"session close: {r}")
+    r = req(sock, {"cmd": "interval", "action": "start", "mode": "sprint", "minutes": 1, "task": "Way back check"})
+    check(r.get("ok") is True, f"a coordination interval starts: {r}")
+    time.sleep(1.5)
+    flow = req(sock, {"cmd": "strip"}).get("flow") or {}
+    check((flow.get("interval") or {}).get("coordination") is True, "the running interval is a coordination interval")
+    r = req(sock, {"cmd": "interval", "action": "done"})
+    check(r.get("ok") is True, f"Done ends it: {r}")
+    flow = settle(sock)
+    by_id = {t["id"]: t for t in flow.get("tasks", [])}
+    group = by_id.get(onto["id"], {})
+    check(group.get("unit") == "group" and group.get("sessions", 0) >= 2, f"{onto['id']} is a group of {group.get('sessions')} sessions")
+    check(by_id.get(shut["id"], {}).get("closed_at") is not None, f"{shut['id']} is closed")
+    stack_new = flow.get("stack") or {}
+    report["sessions_day"] = {"day": day[0], "group": onto["id"], "closed": shut["id"], "stack": {k: stack_new.get(k) for k in ("open", "started", "closed", "peak")}}
+    stop(p, ident, sock, "new collector, sessions Day")
+    closes = scalar(db, "SELECT count(*) FROM session_close")
+    check(closes >= 1, f"session_close holds {closes} row(s)")
+    kinds = scalar(db, "SELECT group_concat(DISTINCT kind) FROM task")
+    check(set(kinds.split(",")) <= {"named", "session"}, f"the task table holds only the kinds the old version knows ({kinds})")
+
+    # 4. The old collector runs on the store as it now is.
+    p, ident = run_collector(bins["old"], env, sock, "old collector")
+    report["old_version"] = req(sock, {"cmd": "version"})
+    strip = req(sock, {"cmd": "strip"})
+    check("error" not in strip and strip.get("flow") is not None, "old collector: the strip answers with its flow")
+    old_rows = {t["id"]: t for t in strip["flow"].get("tasks", [])}
+    g = old_rows.get(onto["id"], {})
+    check(g.get("kind") == "named" and g.get("sessions", 0) >= 2,
+          f"old collector: the group {onto['id']} is a task with {g.get('sessions')} sessions")
+    export = req(sock, {"cmd": "day"})
+    check("error" not in export and export.get("lines"), "old collector: the Day's export answers")
+    settle(sock)
+    r = req(sock, {"cmd": "interval", "action": "start", "mode": "sprint", "minutes": 1, "task": "Old version check"})
+    check(r.get("ok") is True, f"old collector: an interval starts: {r}")
+    r = req(sock, {"cmd": "interval", "action": "end"})
+    check(r.get("ok") is True, f"old collector: and ends: {r}")
+    stop(p, ident, sock, "old collector")
+    check(scalar(db, "PRAGMA user_version") == schema_new, "the old collector left the schema as it found it")
+    check(scalar(db, "SELECT count(*) FROM session_close") == closes, "and the closes as they were")
+
+    # 5. The new collector reads what the old one wrote.
+    p, ident = run_collector(bins["new"], env, sock, "new collector, after the old one")
+    flow = settle(sock)
+    check(flow.get("unit") == "sessions", "the Day is still counted in sessions")
+    names = [t["name"] for t in flow.get("tasks", [])]
+    check("Old version check" in names, "the old collector's interval is in the Day")
+    check({t["id"]: t for t in flow["tasks"]}.get(onto["id"], {}).get("unit") == "group", "the group is still a group")
+    stop(p, ident, sock, "new collector, after the old one")
+
+    with open(os.path.join(home, "report.json"), "w") as f:
+        json.dump(report, f, indent=2, default=str)
+    print(f"\nall checks passed; the copy and report.json are in {home}")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
