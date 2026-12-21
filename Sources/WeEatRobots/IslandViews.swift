@@ -183,6 +183,9 @@ struct IslandView: View {
 
     @Environment(\.renderMode) private var mode
     @State private var contentShown: Bool
+    /// Counts every open and close, so a fade-in scheduled by an open that has since
+    /// closed again does nothing: `expanded` in that closure is the value it was made with.
+    @State private var turn = 0
     /// The collapsed robot's nod, in degrees.
     @State private var nod: Double = 0
 
@@ -278,9 +281,11 @@ struct IslandView: View {
         .animation(mode == .live ? IslandMotion.grow : nil, value: shift)
         .animation(mode == .live ? IslandMotion.grow : nil, value: h)
         .onChange(of: expanded) { _, now in
+            turn += 1
             if now {
+                let opened = turn
                 DispatchQueue.main.asyncAfter(deadline: .now() + IslandMotion.contentDelay) {
-                    if expanded { withAnimation(IslandMotion.contentIn) { contentShown = true } }
+                    if turn == opened { withAnimation(IslandMotion.contentIn) { contentShown = true } }
                 }
             } else {
                 withAnimation(IslandMotion.contentOut) { contentShown = false }
