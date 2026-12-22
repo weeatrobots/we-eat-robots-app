@@ -53,7 +53,7 @@ python3 -m unittest discover -s scripts/tests
 2. **Copy the app to an Applications folder and open it.**
 
    ```bash
-   cp -R "dist/We Eat Robots.app" ~/Applications/ && open ~/Applications/"We Eat Robots.app"
+   mkdir -p ~/Applications && cp -R "dist/We Eat Robots.app" ~/Applications/ && open ~/Applications/"We Eat Robots.app"
    ```
 
 3. **Go through the first run.** It asks which Claude Code folder capture may read, starts the collector the app carries, and says what is still missing. It hands you the commands of the next step to copy, and it sees when they have worked.
