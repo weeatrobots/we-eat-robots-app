@@ -41,17 +41,11 @@ A change to packaging, the collector's start, or the install scripts also needs 
 
 ## Rules
 
-Read [CODING_STANDARDS.md](CODING_STANDARDS.md) before you write or review code, and update it when a change adds or retires a standard. The rules below are part of it.
+[CODING_STANDARDS.md](CODING_STANDARDS.md) holds the rules for the code itself. Read it before you write or review code, and update it when a change adds or retires a standard. The rules here are about how you work.
 
 - **Never touch the live data.** The user's data is in `~/Library/Application Support/WeEatRobots/`. Tests and dev runs use a throwaway home through `WER_HOME`. `scripts/strip-dev` runs the app and a collector of its own that way.
 - **Never stop or replace the running app or collector** unless the user asks. Installing a build quits the app the user is working with.
-- **Engine rules go in `WERCore` or `WERStrip` with a test.** The app target draws what the payload says and decides nothing about the Day.
 - **A visible change gets a still.** `.build/debug/WeEatRobots --render <name> <out.png>` draws a screen from the sample day in `Sources/WeEatRobots/FlowSamples.swift`. Run it with no valid name to list the samples. Look at the picture before you report the change as done.
-- **Pictures come from the sample day only.** Never commit a screenshot of a real screen.
-- **Invented names in tests and samples.** No real session titles, people, companies, or paths from a real home folder.
-- **The build setting has public defaults.** `scripts/buildsetting.py` holds the app's name, bundle identifier, and signing identity. Don't write another value into a script.
-- **Comments cite issues by number.** "Item 113" or "backlog 063" in a comment is the issue with that number in this repository. Keep those references, and add one when a change answers an issue.
-- **The store's schema only moves forward.** A schema change needs a migration, a backup before it, and a test that an older store still opens.
 
 ## Where things are decided
 
