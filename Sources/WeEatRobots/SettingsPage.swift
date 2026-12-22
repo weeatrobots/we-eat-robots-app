@@ -57,7 +57,7 @@ struct SettingsPage: View {
                     }
                     group("Keys") {
                         ForEach([("Next interval", GlobalShortcuts.Action.interval), ("Island", .island), ("Break", .rest)], id: \.0) { name, action in
-                            row(name) { Text(action.keys).font(.system(size: 13, weight: .medium)).foregroundStyle(Paper.ink) }
+                            row(name) { Text(action.keys).font(WER.words(13, .medium)).foregroundStyle(Paper.ink) }
                         }
                     }
                 }

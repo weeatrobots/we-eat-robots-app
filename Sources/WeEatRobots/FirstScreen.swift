@@ -111,7 +111,7 @@ final class FirstScreenController: NSObject, NSWindowDelegate {
             w.isReleasedWhenClosed = false
             // The yellow ground is a light surface in either appearance.
             w.appearance = NSAppearance(named: .aqua)
-            w.backgroundColor = NSColor(srgbRed: 0xE8 / 255, green: 0xF2 / 255, blue: 0x1F / 255, alpha: 1)
+            w.backgroundColor = NSColor(WER.yellow)
             w.contentView = NSHostingView(rootView: FirstScreenView(start: { [weak self] in self?.start() }))
             w.delegate = self
             w.center()

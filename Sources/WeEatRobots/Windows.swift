@@ -111,7 +111,7 @@ enum ShellRenderer {
                                size: SettingsWindowController.size, dark: dark, ground: .windowBackgroundColor)
         case "first":
             png = try snapshot(FirstScreenView(start: {}), size: FirstScreenController.size, dark: false,
-                               ground: NSColor(srgbRed: 0xE8 / 255, green: 0xF2 / 255, blue: 0x1F / 255, alpha: 1))
+                               ground: NSColor(WER.yellow))
         default:
             throw Failure(description: "state must be one of \(states.joined(separator: ", "))")
         }
