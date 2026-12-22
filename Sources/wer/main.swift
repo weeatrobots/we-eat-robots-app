@@ -384,15 +384,8 @@ case "review":
     print("ok")
 case "block":
     guard rest.count == 3 else { usage() }
-    func instant(_ s: String) -> String {
-        if Clock.parse(s) != nil { return s }
-        let p = s.split(separator: ":").compactMap { Int($0) }
-        guard p.count == 2, let d = Calendar.current.date(bySettingHour: p[0], minute: p[1], second: 0, of: Date()) else {
-            fail("times are ISO instants or HH:MM, got \(s)")
-        }
-        return Clock.iso(d)
-    }
-    let (_, obj) = ask(["cmd": "block", "from": instant(rest[0]), "to": instant(rest[1]), "line": rest[2]])
+    // The collector reads HH:MM, since it knows the open Day's zone.
+    let (_, obj) = ask(["cmd": "block", "from": rest[0], "to": rest[1], "line": rest[2]])
     print("moved; the Day's active time stays \(minutes(obj["active_s"]))")
 case "add":
     var req: [String: Any] = ["cmd": "add", "kind": "work"]

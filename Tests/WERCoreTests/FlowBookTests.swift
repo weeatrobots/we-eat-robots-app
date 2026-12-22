@@ -640,6 +640,30 @@ struct FlowCommands {
         #expect(try flow(b, "03:10:01").interval?.start == secs("03:04:00"))
     }
 
+    /// The Day opened in the Chatham Islands (13:45 ahead of UTC on this date), a zone the
+    /// Mac that runs the test is not in, so a time read in the Mac's zone would miss.
+    @Test func aTypedTimeIsReadInTheDaysZoneAndNotTheMacs() throws {
+        let env = try TestEnv()
+        let b = try book(env)
+        b.timeZone = { TimeZone(identifier: "Pacific/Chatham")! }
+        let runner = DayRunner(collector: env.collector, book: b)
+        try typing(b, "03:00:00", "03:10:00")
+        func cmd(_ obj: [String: Any], _ t: String) -> [String: Any] { runner.command(obj, now: at(t)) }
+        #expect(cmd(["cmd": "interval", "action": "start", "mode": "sprint", "minutes": 25, "task": "Notes", "from": "16:49"],
+                    "03:10:00")["ok"] as? Bool == true)
+        #expect(try flow(b, "03:10:01").interval?.start == secs("03:04:00"))
+
+        #expect(cmd(["cmd": "block", "from": "16:50", "to": "16:52", "line": "L1"], "03:10:02")["error"] == nil)
+        let moved = try #require(try env.store.rows("SELECT start_at, end_at FROM reassign").first)
+        #expect(moved["start_at"] as? String == Clock.iso(at("03:05:00")) && moved["end_at"] as? String == Clock.iso(at("03:07:00")))
+
+        #expect(cmd(["cmd": "add", "from": "16:46", "to": "16:48", "name": "Stretching", "kind": "sports"], "03:10:03")["error"] == nil)
+        let added = try #require(try env.store.rows("SELECT start_at, end_at FROM manual_block").first)
+        #expect(added["start_at"] as? String == Clock.iso(at("03:01:00")) && added["end_at"] as? String == Clock.iso(at("03:03:00")))
+
+        #expect((cmd(["cmd": "block", "from": "soon", "to": "16:52", "line": "L1"], "03:10:04")["error"] as? String)?.contains("HH:MM") == true)
+    }
+
     @Test func theTickRunsTheFlowAndNoLongerStartsTheRunModelsBreaks() throws {
         let env = try TestEnv()
         let b = try book(env, settings: ["policy": ["breaks": ["strict": true]]])

@@ -441,12 +441,12 @@ public final class DayRunner {
                                 day: obj["day"] as? String, at: now)
                 return ["ok": true]
             case "block":
-                guard let from = (obj["from"] as? String).flatMap(Clock.parse), let to = (obj["to"] as? String).flatMap(Clock.parse)
-                else { throw DayBook.BookError.invalid("block needs from and to as ISO instants") }
+                guard let from = try typedInstant(obj["from"], now: now), let to = try typedInstant(obj["to"], now: now)
+                else { throw DayBook.BookError.invalid("block needs from and to as HH:MM or ISO instants") }
                 let l = try book.reassign(from: from, to: to, line: obj["line"] as? String ?? "", at: now)
                 return ["ok": true, "active_s": l.lines.reduce(0) { $0 + $1.activeS }.rounded()]
             case "add":
-                guard let from = Self.instant(obj["from"], now: now), let to = Self.instant(obj["to"], now: now)
+                guard let from = try typedInstant(obj["from"], now: now), let to = try typedInstant(obj["to"], now: now)
                 else { throw DayBook.BookError.invalid("add needs --from and --to (HH:MM or ISO)") }
                 let line = try book.addManual(name: obj["name"] as? String ?? "", from: from, to: to,
                                               kind: obj["kind"] as? String ?? "work", at: now)
@@ -543,16 +543,10 @@ public final class DayRunner {
         try JSONSerialization.jsonObject(with: JSONEncoder().encode(v)) as? [String: Any] ?? [:]
     }
 
-    /// `HH:MM` today (in the open Day's zone) or an ISO instant.
-    static func instant(_ v: Any?, now: Date) -> Date? {
-        guard let s = v as? String else { return nil }
-        if let d = Clock.parse(s) { return d }
-        guard let secs = EndOfDay.parseClock(s) else { return nil }
-        let cal = Calendar.current
-        var c = cal.dateComponents([.year, .month, .day], from: now)
-        c.hour = Int(secs) / 3600
-        c.minute = Int(secs) % 3600 / 60
-        return cal.date(from: c)
+    /// A time the person typed, read in the open Day's zone and not the Mac's: after
+    /// travel the two differ until the Day releases.
+    func typedInstant(_ v: Any?, now: Date) throws -> Date? {
+        Self.clockInstant(v, now: now, tz: (try book.currentDay())?.tz)
     }
 
     /// `{"cmd": "interval", "action": "start|done|end|grace_now|timebox|sooner|restore", "mode": "timebox|sprint", "minutes": 25,
@@ -570,7 +564,7 @@ public final class DayRunner {
             // or `wer interval start --from` (an ISO instant or HH:MM today).
             var from: Date?
             if obj["from"] != nil {
-                guard let t = Self.instant(obj["from"], now: now) else {
+                guard let t = try typedInstant(obj["from"], now: now) else {
                     throw DayBook.BookError.invalid("from is an ISO instant or HH:MM")
                 }
                 from = t
@@ -608,7 +602,7 @@ public final class DayRunner {
         switch obj["action"] as? String {
         case "here": try book.answerPresence(gap: gap, at: now)
         case "left":
-            guard let at = Self.clockInstant(obj["at"], now: now, tz: (try book.currentDay())?.tz) else {
+            guard let at = try typedInstant(obj["at"], now: now) else {
                 throw DayBook.BookError.invalid("presence left needs `at` as HH:MM, HH:MM:SS or an ISO instant")
             }
             try book.answerPresence(gap: gap, leftAt: at, at: now)
