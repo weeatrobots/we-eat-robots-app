@@ -38,6 +38,8 @@ A change to packaging, the collector's start, or the install scripts also needs 
 scripts/package-app --allow-dirty && scripts/app-check
 ```
 
+The code follows [CODING_STANDARDS.md](CODING_STANDARDS.md), and a review checks your change against it.
+
 Keep a pull request to one change, so it can be read and merged by itself. In the pull request, say which issue it closes, what you changed, and how you checked it. A change you can see needs a still: `.build/debug/WeEatRobots --render <name> <out.png>` draws any screen from the app's sample day, with no window and no permission.
 
 ## Keep private things out

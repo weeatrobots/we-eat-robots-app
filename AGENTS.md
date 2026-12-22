@@ -41,6 +41,8 @@ A change to packaging, the collector's start, or the install scripts also needs 
 
 ## Rules
 
+Read [CODING_STANDARDS.md](CODING_STANDARDS.md) before you write or review code, and update it when a change adds or retires a standard. The rules below are part of it.
+
 - **Never touch the live data.** The user's data is in `~/Library/Application Support/WeEatRobots/`. Tests and dev runs use a throwaway home through `WER_HOME`. `scripts/strip-dev` runs the app and a collector of its own that way.
 - **Never stop or replace the running app or collector** unless the user asks. Installing a build quits the app the user is working with.
 - **Engine rules go in `WERCore` or `WERStrip` with a test.** The app target draws what the payload says and decides nothing about the Day.
