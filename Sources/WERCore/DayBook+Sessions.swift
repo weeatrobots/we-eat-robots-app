@@ -410,13 +410,13 @@ extension DayBook {
     /// The briefings of a Day: each desktop chat whose first prompt ever is one of the
     /// person's prompts of the Day (`prompts`, in time order), from its process start,
     /// no earlier than the Day's open, to that prompt.
-    func briefings(_ d: DayRow, prompts: [LedgerInput.TypedPrompt]) throws -> [Briefing] {
+    func briefings(_ d: DayRow, prompts: [LedgerInput.TypedPrompt], now: Date) throws -> [Briefing] {
         guard sessionsFirst(d) else { return [] }
         var seen = Set<String>(), out: [Briefing] = []
         for p in prompts where seen.insert(p.session).inserted {
             guard try store.rows("SELECT 1 FROM prompt WHERE session_id = ? AND kind = 'human' AND ts < ? LIMIT 1",
                                  [.text(p.session), .text(Self.iso(p.at))]).isEmpty,
-                  try isDesktopChat(p.session, at: p.at),
+                  try isDesktopChat(p.session, at: now.timeIntervalSince1970),
                   let start = try processStart(session: p.session, before: p.at) else { continue }
             let from = max(start, d.openedAt.timeIntervalSince1970)
             if from < p.at { out.append(Briefing(session: p.session, from: from, to: p.at)) }

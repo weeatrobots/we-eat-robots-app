@@ -450,6 +450,21 @@ struct BriefingANewChat {
         #expect(try active(b, "L2", at: "03:35:00") == 487)                          // 03:26:53 to 03:35:00
     }
 
+    /// Reading the briefings leaves the table of each chat's app standing for the next
+    /// read in the same half minute, however old the prompts are (backlog 187).
+    @Test func theBriefingsKeepTheTableOfApps() throws {
+        let env = try TestEnv()
+        let b = try book(env)
+        try typing(b, "03:00:00", "03:40:00")
+        try newDesktopChat(env, b, "new", title: "Planning")
+        #expect(try b.chatApp("new", at: at("03:35:00").timeIntervalSince1970) == claude)
+        b.chatApps?.apps["mark"] = "kept"
+        let day = try #require(try b.currentDay())
+        #expect(try b.briefings(day, prompts: [.init(at: at("03:30:45").timeIntervalSince1970, session: "new")], now: at("03:35:00")).count == 1)
+        _ = try b.ledger(day, now: at("03:35:00"))
+        #expect(b.chatApps?.apps["mark"] == "kept")
+    }
+
     /// Another app in front stays its own; a click into another chat ends the briefing.
     @Test func anotherAppAndAClickElsewhereAreNotTheBriefing() throws {
         let env = try TestEnv()

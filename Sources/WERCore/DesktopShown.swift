@@ -10,7 +10,7 @@ import Foundation
 /// Only the head of each file is read, in small steps, until both keys are found: the
 /// app writes the ids, folders and times first, and a chat's content (side-session
 /// notes, tool lists) after them. Only the two values are kept, and nothing of the
-/// file is stored. A file is read again only when its modification time changes.
+/// file is stored. `DesktopChatIndex` says when a file is read again.
 public final class DesktopShown {
     public static let bundleId = "com.anthropic.claudefordesktop"
     public static var defaultRoot: URL {
@@ -26,41 +26,15 @@ public final class DesktopShown {
         public let shownAt: Date
     }
 
-    struct Entry { let mtime: Date; let chat: Chat? }
+    let index: DesktopChatIndex
 
-    public let root: URL
-    var cache: [String: Entry] = [:]
-
-    public init(root: URL = DesktopShown.defaultRoot) { self.root = root }
+    public init(index: DesktopChatIndex) { self.index = index }
+    public convenience init(root: URL = DesktopShown.defaultRoot) { self.init(index: DesktopChatIndex(root: root)) }
 
     /// The chat shown, or nil when no file names one (the folder is missing, or no chat
     /// was ever shown).
     public func shown() -> Chat? {
-        let fm = FileManager.default
-        var seen = Set<String>()
-        var best: Chat?
-        for account in (try? fm.contentsOfDirectory(atPath: root.path)) ?? [] {
-            let a = root.appendingPathComponent(account)
-            for org in (try? fm.contentsOfDirectory(atPath: a.path)) ?? [] {
-                let o = a.appendingPathComponent(org)
-                for name in (try? fm.contentsOfDirectory(atPath: o.path)) ?? []
-                where name.hasPrefix("local_") && name.hasSuffix(".json") {
-                    let path = o.appendingPathComponent(name).path
-                    guard let mtime = (try? fm.attributesOfItem(atPath: path))?[.modificationDate] as? Date else { continue }
-                    seen.insert(path)
-                    let entry: Entry
-                    if let c = cache[path], c.mtime == mtime {
-                        entry = c
-                    } else {
-                        entry = Entry(mtime: mtime, chat: DesktopShown.read(path))
-                        cache[path] = entry
-                    }
-                    if let c = entry.chat, c.shownAt > (best?.shownAt ?? .distantPast) { best = c }
-                }
-            }
-        }
-        for gone in cache.keys where !seen.contains(gone) { cache[gone] = nil }
-        return best
+        index.files().values.compactMap(\.shown).max { $0.shownAt < $1.shownAt }
     }
 
     /// The session id and the moment shown from the head of one chat's file.

@@ -5,7 +5,8 @@ import Foundation
 /// reads: `claude-code-sessions/<account>/<org>/local_<id>.json`.
 ///
 /// - **Archived:** `isArchived` sits in a file's head with the chat's two ids, so the
-///   head of every file is read, and read again only when the file changes.
+///   head of every file is read, and read again only when the file changes
+///   (`DesktopChatIndex`).
 /// - **Parent:** `spawnedFrom.sessionId` (a side session or a "btw" fork) and
 ///   `forkedFromSessionId` name the chat that started this one by its `local_` id, and
 ///   `lineageDetached` marks a chat the person took out of its family. These sit after
@@ -26,43 +27,15 @@ public final class DesktopChats {
         public var title: String? = nil
     }
 
-    struct Entry { let mtime: Date; let chat: Chat? }
-
-    public let root: URL
-    var cache: [String: Entry] = [:]
+    let index: DesktopChatIndex
     /// Parents already looked up, by session id; an empty string is "none".
     var parents: [String: String] = [:]
 
-    public init(root: URL = DesktopShown.defaultRoot) { self.root = root }
+    public init(index: DesktopChatIndex) { self.index = index }
+    public convenience init(root: URL = DesktopShown.defaultRoot) { self.init(index: DesktopChatIndex(root: root)) }
 
     /// Every chat's ids and archive mark, by file path.
-    func scan() -> [String: Chat] {
-        let fm = FileManager.default
-        var seen = Set<String>()
-        var out: [String: Chat] = [:]
-        for account in (try? fm.contentsOfDirectory(atPath: root.path)) ?? [] {
-            let a = root.appendingPathComponent(account)
-            for org in (try? fm.contentsOfDirectory(atPath: a.path)) ?? [] {
-                let o = a.appendingPathComponent(org)
-                for name in (try? fm.contentsOfDirectory(atPath: o.path)) ?? []
-                where name.hasPrefix("local_") && name.hasSuffix(".json") {
-                    let path = o.appendingPathComponent(name).path
-                    guard let mtime = (try? fm.attributesOfItem(atPath: path))?[.modificationDate] as? Date else { continue }
-                    seen.insert(path)
-                    let entry: Entry
-                    if let c = cache[path], c.mtime == mtime {
-                        entry = c
-                    } else {
-                        entry = Entry(mtime: mtime, chat: DesktopChats.readHead(path, written: mtime))
-                        cache[path] = entry
-                    }
-                    if let c = entry.chat { out[path] = c }
-                }
-            }
-        }
-        for gone in cache.keys where !seen.contains(gone) { cache[gone] = nil }
-        return out
-    }
+    func scan() -> [String: Chat] { index.files().compactMapValues(\.chat) }
 
     /// Each chat with a session id: whether it is archived, and its file's last write.
     public func archive() -> [String: (archived: Bool, written: Double)] {

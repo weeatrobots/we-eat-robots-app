@@ -79,7 +79,10 @@ do { book = try DayBook(store: store, paths: paths) } catch { fail("\(error)") }
 nonisolated(unsafe) let runner = DayRunner(collector: collector, book: book)
 // The chat the Claude desktop app shows, from the app's own chat files: ids and times
 // only, no permission (docs/plans/2026-11-17-desktop-chat-in-front-spike.md).
-nonisolated(unsafe) let desktopShown = DesktopShown()
+// One index of those files serves every reader, and looks at them again only after a
+// change in their folder (backlog 187).
+nonisolated(unsafe) let desktopIndex = DesktopChatIndex.watched()
+nonisolated(unsafe) let desktopShown = DesktopShown(index: desktopIndex)
 runner.desktopShown = { desktopShown.shown() }
 // A project in front, which the chat files cannot say (backlog 181): the window's
 // title and its page's address, through Accessibility.
@@ -103,7 +106,7 @@ nonisolated(unsafe) let chatGPTSource = ChatGPTSource()
 // Sessions first: closing and parents, from the same files. The desktop app's archive
 // mark and Codex's archive time close a session on the stack; the chat that started a
 // desktop chat puts the two in one group (docs/plans/2026-11-20-sessions-first-proposal.md).
-nonisolated(unsafe) let desktopChats = DesktopChats()
+nonisolated(unsafe) let desktopChats = DesktopChats(index: desktopIndex)
 runner.hostCloses = {
     DayBook.HostCloses(desktop: desktopChats.archive(),
                        codex: codexSource.archived().merging(chatGPTSource.archived()) { codex, _ in codex })

@@ -999,10 +999,12 @@ extension DayBook {
     /// How far back Preparation's field finds a chat by its typed prompts.
     static let earlierChatReachS: Double = 14 * 86_400
 
-    /// The app a chat runs in, by bundle ID, at `t`: the host the registry last saw it in
+    /// The app a chat runs in, by bundle ID: the host the registry last saw it in
     /// (the Claude desktop app, Rex, a terminal), Codex for a Codex thread, else the app
     /// last in front while the chat was; nil when none is known. The three are read for
-    /// every chat once per half minute; a chat new within it is read on its own.
+    /// every chat once per half minute; a chat new within it is read on its own. `t` is the
+    /// moment of asking and never a moment in the past: another half minute reads the
+    /// whole focus record again (backlog 187).
     func chatApp(_ sid: String, at t: Double) throws -> String? {
         let bucket = Int(t / 30)
         if chatApps?.bucket != bucket {

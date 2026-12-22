@@ -761,7 +761,7 @@ public final class DayBook {
             return LedgerInput.TypedPrompt(at: t.timeIntervalSince1970, session: s)
         }
         // A new desktop chat's briefing counts on it (backlog 132).
-        for b in try briefings(d, prompts: typed) { focus = Self.briefed(focus, b) }
+        for b in try briefings(d, prompts: typed, now: now) { focus = Self.briefed(focus, b) }
         var input = LedgerInput(window: w, policy: d.policy, actions: try actions(day: d.id), focus: focus, presence: p,
                                 corrections: try corrections(d), intervals: taskIntervals, prompts: typed)
         return Ledger.compute(input)
