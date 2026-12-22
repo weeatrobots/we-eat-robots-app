@@ -170,7 +170,7 @@ struct LoopPage: View {
             VStack(alignment: .leading, spacing: 0) {
                 DayPicture()
                 VStack(alignment: .leading, spacing: 18) {
-                    TermRow(term: "Session", text: "A Claude Code conversation you have open. The app sees which one you work in.") { SessionIcon(color: Paper.ink) }
+                    TermRow(term: "Session", text: "An AI conversation you have open. The app sees which one you work in.") { SessionIcon(color: Paper.ink) }
                     TermRow(term: "Interval", text: "A stretch of work you start, on one session. Black is time in another.") {
                         Rectangle().fill(Paper.yellow).frame(width: 18, height: 12).overlay(Rectangle().strokeBorder(Paper.ink, lineWidth: 2))
                     }
