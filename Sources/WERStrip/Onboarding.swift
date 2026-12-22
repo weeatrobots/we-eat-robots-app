@@ -24,6 +24,15 @@ public enum OnboardingPlan {
         ((try? FileManager.default.contentsOfDirectory(atPath: paths.exports.path)) ?? []).contains { $0.hasSuffix(".json") }
     }
 
+    /// Nothing is left to set up: the plugin is on, and a session shows by itself once
+    /// it has a prompt.
+    public static func setUp(_ c: CaptureChecklist) -> Bool {
+        switch c.need {
+        case nil, .openSession, .reload: return true
+        default: return false
+        }
+    }
+
     /// An interval of today, running or ended: whoever started one is past the first run.
     public static func started(_ flow: Flow?) -> Bool { flow?.interval != nil || flow?.lastInterval != nil }
 }

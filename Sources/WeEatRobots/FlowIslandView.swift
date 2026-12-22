@@ -71,6 +71,7 @@ struct FlowIsland: View {
             VStack(alignment: .leading, spacing: 0) {
                 TopRow(headroom: headroom, notchWidth: notch) { EmptyView() } trailing: { EmptyView() }
                 Text(model.problem ?? "Waiting for capture").font(Paper.name).foregroundStyle(Paper.ink).lineLimit(3).padding(.top, 22)
+                Button("Set up capture") { actions.openControl() }.buttonStyle(.paper(.primary)).padding(.top, 18)
             }
             .padding(.horizontal, Self.sidePad).padding(.bottom, Self.bottomPad)
             .frame(width: main, alignment: .topLeading)

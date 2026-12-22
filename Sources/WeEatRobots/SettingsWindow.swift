@@ -15,7 +15,11 @@ enum ShellDefaults {
     }
     /// A sound when a break's countdown ends.
     static let breakEndSound = "breakEndSound"
+    /// The first run is over. It keeps the key of the single screen it replaced, so
+    /// whoever saw that one is not taken for someone new.
     static let firstScreenShown = "firstScreenShown"
+    /// The first run was opened, and capture was not set up yet when it was left.
+    static let onboardingBegun = "onboardingBegun"
     /// The open island closes when the pointer leaves it; off, it closes on a click outside it.
     static let closeOnPointerOut = "closeOnPointerOut"
     /// The interval whose wrap-up was left with Today, by its id.

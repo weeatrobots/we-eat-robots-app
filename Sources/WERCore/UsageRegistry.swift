@@ -25,7 +25,7 @@ public enum UsageRegistry {
         "cover.lock",       // the day's lock
         "window.day",       // the Today window
         "window.settings",
-        "window.welcome",   // the first screen
+        "window.welcome",   // the first run
         "window.prompt",    // a one-line text prompt (rename, goal)
         "menu.dock",
         "menu.app",
@@ -191,7 +191,20 @@ public enum UsageRegistry {
         // Menus.
         "Today": "menu.today",
         "Settings…": "menu.settings",
-        "About We Eat Robots": "menu.about",
+        "Welcome to We Eat Robots": "menu.welcome",
+        // The first run's window.
+        "Fine-tune yourself": "welcome.begin",
+        "A day: an interval, rest, an interval, rest, and the finish": "welcome.day",
+        "Back": "welcome.back",
+        "Skip for now": "welcome.skip",
+        "Allow": "capture.allow",
+        "Copy": "capture.copy",
+        "Copied": "capture.copy",
+        "Try again": "capture.start",
+        "Replace it": "capture.replace",
+        "Set up capture": "capture.open",
+        "Go without": "finish.confirm",
+        "Open the island": "welcome.island",
     ]
 
     /// Accessibility identifiers and their control ids, for controls with no fixed label.
@@ -218,7 +231,7 @@ public enum UsageRegistry {
     ]
 
     /// Commands that are the app's own housekeeping, never a control: not recorded.
-    public static let quietCommands: Set<String> = ["strip", "days", "version", "ping", "settings.get"]
+    public static let quietCommands: Set<String> = ["strip", "days", "version", "ping", "status", "settings.get"]
 
     /// Every control id a label or identifier can resolve to.
     public static var controls: Set<String> { Set(labels.values).union(identifiers.values) }

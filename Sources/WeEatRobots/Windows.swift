@@ -91,12 +91,13 @@ struct InputView: View {
     }
 }
 
-/// Stills of the shell's windows: `--render capture|capture-dark|first <out.png>`.
+/// Stills of the shell's windows: `--render capture|capture-dark <out.png>`, and the
+/// first run's pages and states (`OnboardingSamples`).
 /// Each is the real view in a real, unshown window, drawn into a bitmap, so standard
 /// controls are drawn as they are on screen.
 @MainActor
 enum ShellRenderer {
-    static let states = ["capture", "capture-dark", "first"]
+    static let states = ["capture", "capture-dark"] + OnboardingSamples.names
 
     struct Failure: Error, CustomStringConvertible { let description: String }
 
@@ -109,10 +110,11 @@ enum ShellRenderer {
             let launcher = CollectorLauncher(paths: Paths.fromEnvironment())
             png = try snapshot(SettingsView(store: store, launcher: launcher, still: true),
                                size: SettingsWindowController.size, dark: dark, ground: .windowBackgroundColor)
-        case "first":
-            png = try snapshot(FirstScreenView(start: {}), size: FirstScreenController.size, dark: false,
-                               ground: NSColor(WER.yellow))
         default:
+            if let m = OnboardingSamples.model(state) {
+                png = try snapshot(OnboardingView(m: m), size: OnboardingController.size, dark: false, ground: NSColor(Paper.ground))
+                break
+            }
             throw Failure(description: "state must be one of \(states.joined(separator: ", "))")
         }
         try png.write(to: URL(fileURLWithPath: path))

@@ -41,6 +41,7 @@ enum AlignCheck {
             pill("Cover button, filled on black", Button(label) {}.buttonStyle(CoverButtonStyle(fill: true))),
             pill("Cover button, outline on yellow", Button(label) {}.buttonStyle(CoverButtonStyle(onYellow: true))),
             pill("Cover button, filled on yellow", Button(label) {}.buttonStyle(CoverButtonStyle(fill: true, onYellow: true))),
+            pill("The first run's button on yellow", Button(label) {}.buttonStyle(CoverPageButtonStyle())),
             pill("Unlock on the lock", UnlockPill(label: label, width: 112, done: 0)),
             Probe(name: "Break: the cup beside the word", view: AnyView(Button {} label: { Marked(text: label) { RestMark(size: 15, color: Paper.ink) } }
                 .buttonStyle(.paper(.rest))), parts: (0, 1), inShape: true),
@@ -81,6 +82,32 @@ enum AlignCheck {
                       Rectangle().fill(Paper.ink).frame(width: 14, height: 14)
                       Text(label).font(WER.words(12.5, .medium)).foregroundStyle(Paper.ink2).capMiddle(Faces.sans(.medium), 12.5)
                   }.frame(height: 28)), parts: (0, 1)),
+            // The first run's pages.
+            Probe(name: "First run: a term's mark beside the term",
+                  view: framed(HStack(alignment: .firstTextBaseline, spacing: 14) {
+                      Rectangle().fill(Paper.ink).frame(width: 18, height: 12).onCaps(Faces.sans(.bold), 15)
+                      Text(label).font(WER.words(15, .bold)).foregroundStyle(Paper.ink)
+                  }), parts: (0, 1)),
+            Probe(name: "First run: a check beside its name",
+                  view: framed(HStack(spacing: 14) {
+                      Rectangle().fill(Paper.ink).frame(width: 18, height: 18)
+                      Text(label).font(WER.words(15, .semibold)).foregroundStyle(Paper.ink).capMiddle(Faces.sans(.semibold), 15)
+                  }.frame(height: 44)), parts: (0, 1)),
+            Probe(name: "First run: a folder's box beside its path",
+                  view: framed(HStack(spacing: 10) {
+                      Rectangle().fill(Paper.ink).frame(width: 14, height: 14)
+                      Text(label).font(WER.figure(13, .medium)).foregroundStyle(Paper.ink).capMiddle(Faces.mono(.medium), 13)
+                  }), parts: (0, 1)),
+            Probe(name: "First run: the page marks beside the headline",
+                  view: framed(HStack(alignment: .firstTextBaseline, spacing: 12) {
+                      Text(label).font(WER.headline).foregroundStyle(Paper.ink)
+                      Rectangle().fill(Paper.ink).frame(width: 9, height: 9).onCaps(Faces.sans(.bold), 28)
+                  }), parts: (2, 0)),
+            Probe(name: "First run: the finish's step beside its time",
+                  view: framed(HStack(spacing: 18) {
+                      Rectangle().fill(Paper.ink).frame(width: 36, height: 36)
+                      Text(label).font(WER.figure(44, .semibold)).foregroundStyle(Paper.ink).capMiddle(Faces.mono(.semibold), 44)
+                  }), parts: (0, 1)),
             Probe(name: "Break: its minutes beside the word",
                   view: framed(HStack(spacing: 8) {
                       Text(label).font(WER.words(14, .semibold)).foregroundStyle(Paper.ink).capMiddle(Faces.sans(.semibold), 14)

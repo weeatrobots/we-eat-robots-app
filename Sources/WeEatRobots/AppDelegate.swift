@@ -50,14 +50,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private lazy var windows = WindowController()
     private lazy var covers = CoverController(model: model, actions: actions)
     private lazy var launcher = CollectorLauncher(paths: Paths.fromEnvironment())
-    // Shell: Settings (which holds capture's state), the first screen, the Dock.
+    // Shell: Settings (which holds capture's state), the first run, the Dock.
     private lazy var settings = SettingsWindowController(launcher: launcher, socketPath: model.socketPath)
-    private lazy var firstScreen = FirstScreenController(openIsland: { [weak self] in self?.openIsland() })
+    private lazy var onboarding = OnboardingController(paths: Paths.fromEnvironment(), launcher: launcher, strip: model,
+                                                       openIsland: { [weak self] in self?.openIsland() })
     private lazy var actions = StripActions(
         send: { [weak self] in self?.model.send($0) },
         sendThen: { [weak self] request, then in self?.model.send(request, then: then) },
         ask: { [weak self] title, initial, validate, done in self?.windows.ask(title, initial, validate, done) },
-        openControl: { [weak self] in self?.settings.show() },
+        openControl: { [weak self] in self?.showCapture() },
         openSettings: { [weak self] in self?.showSettingsPage() },
         settingsParts: { [weak self] in self?.settings.parts },
         wrapUpLeft: { UserDefaults.standard.set($0, forKey: ShellDefaults.wrapUpSeen) },
@@ -143,19 +144,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 _ = delegate.applicationShouldHandleReopen(NSApp, hasVisibleWindows: false)
             }
         }
-        firstScreen.showOnce()
+        onboarding.showIfNew()
         onSignal(SIGTERM) { $0.stop("SIGTERM") }
         onSignal(SIGINT) { $0.stop("SIGINT") }
     }
 
     private func launcherChanged() {
         switch launcher.state {
-        case .failed, .offerReplace: settings.show()
+        case .failed, .offerReplace: if !onboarding.isUp { showCapture() }
         default: break
         }
         withObservationTracking({ _ = launcher.state }, onChange: { [weak self] in
             DispatchQueue.main.async { MainActor.assumeIsolated { self?.launcherChanged() } }
         })
+    }
+
+    /// What capture needs: a page of the first run until that is over, then capture's own window.
+    private func showCapture() {
+        if onboarding.active { onboarding.show(at: .capture) } else { settings.show() }
     }
 
     // MARK: Shell (Dock, menus, reopening)
@@ -218,13 +224,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Settings lies on the open island; with nothing captured yet, capture's own window opens.
     private func showSettingsPage() {
-        guard model.payload?.flow != nil, !covers.isCovering else { return settings.show() }
+        guard model.payload?.flow != nil, !covers.isCovering else { return showCapture() }
         openIsland(stays: Self.keyboardStay)
         model.ui.page = .settings
     }
-    @objc func showFirstScreen() {
-        UsageTracker.shared.menuChose("menu.about")
-        firstScreen.show()
+    @objc func showOnboarding() {
+        UsageTracker.shared.menuChose("menu.welcome")
+        onboarding.show(at: .opening)
     }
 
     // MARK: Usage log
@@ -262,7 +268,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let main = NSMenu()
         let appItem = NSMenuItem()
         let app = NSMenu(title: "We Eat Robots")
-        app.addItem(menuItem("About We Eat Robots", #selector(showFirstScreen), key: ""))
+        app.addItem(menuItem("Welcome to We Eat Robots", #selector(showOnboarding), key: ""))
         app.addItem(.separator())
         app.addItem(menuItem("Settings…", #selector(showSettings), key: ","))
         app.addItem(.separator())
@@ -311,6 +317,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.poll()
         covers.refresh()
         followFlow()
+        onboarding.tick()
         for s in strips.values { s.refresh() }
         UsageTracker.shared.sync()
     }
@@ -348,7 +355,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if trigger != lastTrigger {
             lastTrigger = trigger
             waitingForActivity = nil
-            if let t = trigger, !covers.isCovering,
+            // The first run ends on the island; Home does not open over it by itself.
+            if let t = trigger, !covers.isCovering, !(t.kind == .firstOpen && onboarding.isUp),
                !([.hardStop, .softStop].contains(t.kind) && model.ui.hardStopSeen == Self.aheadKey(p?.flow?.finish)) {
                 if t.waitsForActivity {
                     waitingForActivity = t

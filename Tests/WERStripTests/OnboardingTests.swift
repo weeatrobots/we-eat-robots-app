@@ -75,6 +75,13 @@ private func facts(scope: Scope.Reading = .folders([usual]), collector: CaptureF
         #expect(OnboardingPlan.opens(done: false, begun: true, usedBefore: true))
     }
 
+    @Test func theFirstRunIsOverOnceNothingIsLeftToSetUp() {
+        #expect(OnboardingPlan.setUp(facts()) && OnboardingPlan.setUp(facts(seen: SessionsSeen(hooked: 0, silent: 1))))
+        #expect(OnboardingPlan.setUp(facts(seen: SessionsSeen(hooked: 1))))
+        #expect(!OnboardingPlan.setUp(facts(plugins: [usual: .missing])))
+        #expect(!OnboardingPlan.setUp(facts(scope: .missing)) && !OnboardingPlan.setUp(facts(collector: .checking)))
+    }
+
     @Test func aHomeWithAnEndedDayWasInUse() throws {
         let base = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("fs-\(UUID().uuidString.prefix(8))")
         defer { try? FileManager.default.removeItem(at: base) }

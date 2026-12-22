@@ -17,7 +17,7 @@ if args.first == "--help" {
               state: island, collapsed, cover, or a sample's name (an unknown name lists them)
               The payload is the collector's live `strip` reply, or a JSON file of one.
           WeEatRobots --render <window> <out.png> [--payload <file.json>|live]
-              window: capture, capture-dark, first
+              window: \(ShellRenderer.states.joined(separator: ", "))
         """)
     exit(0)
 }
@@ -89,6 +89,15 @@ if args.first == "--island-check" {
         exit(3)
     }
     exit(MainActor.assumeIsolated { IslandCheck.run() } ? 0 : 1)
+}
+
+// `--onboarding-check`: the first run against a real collector and the plugin's hook,
+// in the empty home `WER_HOME` names. Its window shows for some ten seconds.
+if args.first == "--onboarding-check" {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    app.finishLaunching()
+    exit(MainActor.assumeIsolated { OnboardingCheck.run(paths: paths) } ? 0 : 1)
 }
 
 if args.first == "--render" {
