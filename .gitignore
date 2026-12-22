@@ -8,5 +8,8 @@ output/
 # A build setting of your own (scripts/buildsetting.py)
 build.local.env
 
+# Your own notes for Claude Code
+CLAUDE.local.md
+
 # Scratch files from Compound Engineering skills
 .context/compound-engineering/
