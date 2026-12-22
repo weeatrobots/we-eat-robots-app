@@ -50,13 +50,15 @@ python3 -m unittest discover -s scripts/tests
    scripts/package-app
    ```
 
-2. **Say which Claude Code profile capture reads.** The collector doesn't start without this file. `--deny DIR` names a project folder to skip, and you can repeat it.
+2. **Copy the app to an Applications folder and open it.**
 
    ```bash
-   scripts/cutover scope --config-dir ~/.claude
+   cp -R "dist/We Eat Robots.app" ~/Applications/ && open ~/Applications/"We Eat Robots.app"
    ```
 
-3. **Add the capture plugin to Claude Code.**
+3. **Go through the first run.** It asks which Claude Code folder capture may read, starts the collector the app carries, and says what is still missing. It hands you the commands of the next step to copy, and it sees when they have worked.
+
+4. **Add the capture plugin to Claude Code,** from this repository's folder.
 
    ```bash
    claude plugin marketplace add ./plugin
@@ -66,13 +68,13 @@ python3 -m unittest discover -s scripts/tests
    claude plugin install we-eat-robots@we-eat-robots-local
    ```
 
-4. **Copy the app to an Applications folder and open it.** The app starts the collector it carries.
-
-   ```bash
-   cp -R "dist/We Eat Robots.app" ~/Applications/ && open ~/Applications/"We Eat Robots.app"
-   ```
-
 A session that was already open picks the plugin up after `/reload-plugins`.
+
+To keep capture out of a project folder, write the collector's scope yourself, before the first run or later. `--deny DIR` names a folder to skip, and you can repeat it. The collector doesn't start without this file, and the first run never replaces one.
+
+```bash
+scripts/cutover scope --config-dir ~/.claude --deny ~/Private
+```
 
 ### Signing and a build of your own
 
@@ -100,7 +102,7 @@ The app's name and bundle identifier can be set the same way, with `WER_APP_NAME
 | `Sources/wer-capture/` | The collector, which serves the store on a Unix socket |
 | `Sources/wer/` | The CLI, a client of that socket |
 | `Sources/WERStrip/` | Pure models of the island's screens, with no UI framework |
-| `Sources/WeEatRobots/` | The app: the island, the covers, Settings, the first screen, and the samples its stills draw |
+| `Sources/WeEatRobots/` | The app: the island, the covers, Settings, the first run, and the samples its stills draw |
 | `Tests/` | `WERCoreTests` and `WERStripTests` |
 | `plugin/` | The Claude Code plugin `we-eat-robots`, which sends each session's hook events to the collector, and its local marketplace |
 | `scripts/` | Packaging, install, checks, and dev runs; each prints its own usage at the top of the file |
@@ -113,6 +115,7 @@ The app's name and bundle identifier can be set the same way, with `WER_APP_NAME
 - `scripts/smoke` tests the built binaries in a throwaway home.
 - `scripts/app-check [--app PATH]` checks a packaged app in throwaway homes: the app starts its collector, capture outlives the app, a relaunch reuses it, and a second collector is refused.
 - `.build/debug/WeEatRobots --render <name> <out.png>` draws a screen to a PNG with the app's own views, with no window and no permission. Run it with no valid name to list the samples.
+- `WER_HOME=<empty folder> .build/debug/WeEatRobots --onboarding-check` goes through the first run against a collector of its own and the plugin's hook, from nothing set up to a running interval. Its window shows for some ten seconds. In a throwaway home the first run stays away unless `WER_SHOW_FIRST=1` asks for it.
 
 The other scripts (`cutover`, `migration-check`, `way-back-check`, `isolated-run`, `shadow-feed`, `scenario`, `day-check`) were written for the author's own installs and say at the top of each file what they touch.
 
