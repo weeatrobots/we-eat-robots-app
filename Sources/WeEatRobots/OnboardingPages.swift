@@ -52,7 +52,7 @@ struct OpeningPage: View {
                 Text(Self.status(m.checklist)).font(WER.words(15, .medium)).capMiddle(Faces.sans(.medium), 15)
             }
             .padding(.top, 20)
-            Button("Fine-tune yourself") { m.go(.loop) }
+            Button("Start") { m.go(.loop) }.accessibilityIdentifier("usage:welcome.begin")
                 .buttonStyle(CoverPageButtonStyle()).keyboardShortcut(.defaultAction)
                 .padding(.top, 26).padding(.bottom, 40)
         }

@@ -193,7 +193,6 @@ public enum UsageRegistry {
         "Settings…": "menu.settings",
         "Welcome to We Eat Robots": "menu.welcome",
         // The first run's window.
-        "Fine-tune yourself": "welcome.begin",
         "A day: an interval, rest, an interval, rest, and the finish": "welcome.day",
         "Back": "welcome.back",
         "Skip for now": "welcome.skip",
