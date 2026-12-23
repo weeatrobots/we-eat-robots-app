@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 170" width="960" height="170" role="img" aria-label="The six colors: yellow, pink, paper, light paper, ink, and black">
+<rect width="960" height="170" fill="#FFFFFF"/>
+<g stroke="#111111" stroke-width="2">
+<rect x="20" y="20" width="140" height="80" fill="#E8F21F"/><rect x="176" y="20" width="140" height="80" fill="#FF5CA5"/><rect x="332" y="20" width="140" height="80" fill="#EDE7D8"/><rect x="488" y="20" width="140" height="80" fill="#F6F3EC"/><rect x="644" y="20" width="140" height="80" fill="#111111"/><rect x="800" y="20" width="140" height="80" fill="#000000"/>
+</g>
+<g font-family="IBM Plex Sans, Helvetica, Arial, sans-serif" font-size="15" fill="#111111">
+<text x="20" y="126" font-weight="600">Yellow</text><text x="20" y="148">#E8F21F</text>
+<text x="176" y="126" font-weight="600">Pink</text><text x="176" y="148">#FF5CA5</text>
+<text x="332" y="126" font-weight="600">Paper</text><text x="332" y="148">#EDE7D8</text>
+<text x="488" y="126" font-weight="600">Light paper</text><text x="488" y="148">#F6F3EC</text>
+<text x="644" y="126" font-weight="600">Ink</text><text x="644" y="148">#111111</text>
+<text x="800" y="126" font-weight="600">Black</text><text x="800" y="148">#000000</text>
+</g>
+</svg>

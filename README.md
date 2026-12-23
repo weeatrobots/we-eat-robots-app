@@ -108,6 +108,7 @@ The app's name and bundle identifier can be set the same way, with `WER_APP_NAME
 | `scripts/` | Packaging, install, checks, and dev runs; each prints its own usage at the top of the file |
 | `Resources/` | The fonts (IBM Plex, with their license files), the icon, the logo artwork, and the design tokens |
 | `docs/help/` | The user guide |
+| `docs/brand/` | The brand guidelines and the icons. The name and the robot are outside the MIT license; see [TRADEMARKS.md](TRADEMARKS.md) |
 
 ## Dev runs and checks
 

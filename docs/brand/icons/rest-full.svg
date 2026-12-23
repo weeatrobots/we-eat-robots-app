@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 14 14" width="14" height="14" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="Rest due">
+<clipPath id="cup"><path d="M1.12 1.68h8.12a.56.56 0 0 1 .56.56V9.52a2.8 2.8 0 0 1-2.8 2.8H3.36a2.8 2.8 0 0 1-2.8-2.8V2.24a.56.56 0 0 1 .56-.56z"/></clipPath>
+<path d="M10.38 3.84a2.8 2.8 0 0 1 0 5.48" stroke-width="1.56" stroke-linecap="butt"/>
+<g clip-path="url(#cup)"><path d="M.56 1.68H9.8V12.32H.56z" fill="#FF5CA5" stroke="none"/><path d="M1.12 1.68h8.12a.56.56 0 0 1 .56.56V9.52a2.8 2.8 0 0 1-2.8 2.8H3.36a2.8 2.8 0 0 1-2.8-2.8V2.24a.56.56 0 0 1 .56-.56z" stroke-width="3.12"/></g>
+</svg>

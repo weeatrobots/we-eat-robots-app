@@ -38,8 +38,7 @@ struct OpeningPage: View {
     var body: some View {
         let need = m.checklist.need
         VStack(alignment: .leading, spacing: 0) {
-            // The artwork carries its own clear space on the yellow ground.
-            Artwork.taglineLockupOnYellow.view(height: 178).padding(.leading, 21 - OnboardingView.pad).padding(.top, 34)
+            Artwork.lockupBlack.view(height: 106).padding(.top, 54).padding(.bottom, 14)
             Text("To work and live well with AI, we need to become more human, less robot.")
                 .font(WER.words(22, .bold)).lineSpacing(3).fixedSize(horizontal: false, vertical: true).padding(.top, 22)
             Text("We Eat Robots helps you tame the bots and fine-tune yourself, so you get back the rest, focus, and life that bring out the best in both of you.")

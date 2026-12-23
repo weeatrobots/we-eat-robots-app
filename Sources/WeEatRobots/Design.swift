@@ -128,7 +128,7 @@ extension ButtonStyle where Self == WERButtonStyle {
 /// Files live in `Resources/Logo` (the packaged app carries them in
 /// `Contents/Resources/Logo`).
 enum Artwork {
-    case robotBlack, robotWhite, robotYellow, robotAsleepWhite, robotAsleepBlack, robotHappyYellow, nameBlack, nameHighlight, nameHighlightDark, taglineLockupOnYellow, lockupBlack, lockupWhite, lockupHighlight,
+    case robotBlack, robotWhite, robotYellow, robotAsleepWhite, robotAsleepBlack, robotHappyYellow, nameBlack, nameHighlight, nameHighlightDark, lockupBlack, lockupWhite, lockupHighlight,
          lockupHighlightDark, avatar
 
     var file: String {
@@ -146,7 +146,6 @@ enum Artwork {
         case .nameBlack: return "name-black.svg"
         case .nameHighlight: return "name-highlight.svg"
         case .nameHighlightDark: return "name-highlight-dark.svg"
-        case .taglineLockupOnYellow: return "tagline-lockup-on-yellow.svg"
         case .lockupBlack: return "lockup-black.svg"
         case .lockupWhite: return "lockup-white.svg"
         case .lockupHighlight: return "lockup-highlight.svg"

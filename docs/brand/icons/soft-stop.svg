@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 13 13" width="13" height="13" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="Soft stop">
+<path d="M2 1v11" stroke-width="1.4"/>
+<path d="M2.7 1.6h8.3v5.6H2.7z" stroke-width="1.2" stroke-linejoin="miter"/>
+<path d="M2.7 1.6h2.8v2.8H2.7zM8.2 1.6H11v2.8H8.2zM5.5 4.4h2.7v2.8H5.5z" fill="currentColor" stroke="none"/>
+</svg>

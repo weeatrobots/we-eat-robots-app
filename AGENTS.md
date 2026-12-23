@@ -16,6 +16,7 @@ A Mac app that lives in the notch, with a collector that captures Claude Code se
 | `plugin/` | The Claude Code plugin that sends hook events to the collector |
 | `scripts/` | Packaging, install, checks, and dev runs, in Python; each says at the top of the file what it does and touches |
 | `docs/help/` | The user guide |
+| `docs/brand/` | The brand guidelines; read them before you change how a screen looks |
 
 ## Build and test
 
